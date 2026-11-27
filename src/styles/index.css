@@ -1,0 +1,44 @@
+@import 'tailwindcss';
+@import './tokens.css';
+
+@theme {
+  --font-display: 'Fredoka', 'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif;
+  --font-sans: 'Plus Jakarta Sans', ui-sans-serif, system-ui, sans-serif;
+
+  --color-arena-purple: #7c3aed;
+  --color-arena-purple-dark: #5b21b6;
+  --color-arena-blue: #2563eb;
+  --color-arena-blue-dark: #1d4ed8;
+  --color-arena-yellow: #facc15;
+  --color-arena-yellow-dark: #ca8a04;
+  --color-arena-coral: #ff6b6b;
+  --color-arena-coral-dark: #e11d48;
+  --color-arena-bg: #f8f7ff;
+  --color-arena-ink: #1e1b4b;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color: var(--ega-ink);
+    background-color: var(--ega-bg);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.arena-grid-bg {
+  background-image:
+    radial-gradient(circle at 12% 18%, rgba(124, 58, 237, 0.12) 0, transparent 34%),
+    radial-gradient(circle at 88% 12%, rgba(37, 99, 235, 0.12) 0, transparent 32%),
+    radial-gradient(circle at 82% 84%, rgba(255, 107, 107, 0.1) 0, transparent 32%),
+    radial-gradient(circle at 16% 86%, rgba(250, 204, 21, 0.16) 0, transparent 30%);
+}

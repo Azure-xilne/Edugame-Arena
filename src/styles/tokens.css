@@ -1,0 +1,39 @@
+:root {
+  /* EduGame Arena Brand Palette: Purple, Blue, Yellow, Coral */
+  --ega-purple-50: #f5f3ff;
+  --ega-purple-100: #ede9fe;
+  --ega-purple-500: #7c3aed;
+  --ega-purple-600: #6d28d9;
+  --ega-purple-700: #5b21b6;
+
+  --ega-blue-50: #eff6ff;
+  --ega-blue-100: #dbeafe;
+  --ega-blue-500: #2563eb;
+  --ega-blue-600: #1d4ed8;
+
+  --ega-yellow-50: #fefce8;
+  --ega-yellow-100: #fef9c3;
+  --ega-yellow-400: #facc15;
+  --ega-yellow-500: #eab308;
+
+  --ega-coral-50: #fff1f2;
+  --ega-coral-100: #ffe4e6;
+  --ega-coral-500: #ff6b6b;
+  --ega-coral-600: #e11d48;
+
+  /* Neutrals & Surfaces */
+  --ega-bg: #f8f7ff;
+  --ega-surface: #ffffff;
+  --ega-surface-muted: #f3f1ff;
+  --ega-ink: #1e1b4b;
+  --ega-ink-muted: #4b5563;
+  --ega-border: #e2ddf8;
+
+  /* Tactile Gaming Shadows */
+  --ega-shadow-card: 0 10px 28px -10px rgba(109, 40, 217, 0.14);
+  --ega-shadow-lift: 0 16px 36px -12px rgba(37, 99, 235, 0.22);
+  --ega-shadow-press-purple: 0 4px 0 #4c1d95;
+  --ega-shadow-press-blue: 0 4px 0 #1e40af;
+  --ega-shadow-press-yellow: 0 4px 0 #ca8a04;
+  --ega-shadow-press-coral: 0 4px 0 #be123c;
+}
