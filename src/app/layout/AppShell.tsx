@@ -57,7 +57,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <div className="flex items-center gap-2">
             <Badge tone={supabaseStatus.isConfigured ? 'success' : 'yellow'}>
               <Sparkles className="h-3 w-3" />
-              {supabaseStatus.isConfigured ? 'Supabase Ready' : 'Local Foundation Mode'}
+              {supabaseStatus.isConfigured ? 'Supabase Configured' : 'Local Foundation Mode'}
             </Badge>
           </div>
         </div>

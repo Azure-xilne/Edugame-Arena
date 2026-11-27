@@ -1,3 +1,4 @@
+import { Suspense, lazy } from 'react';
 import { Compass, Layers, Rocket, Zap } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { Badge, Card, StatusNotice, getButtonClasses } from '../../components/ui';
@@ -7,6 +8,14 @@ import { TeamBattleShowcase } from '../../features/teams';
 import { GAME_REGISTRY } from '../../games';
 import { getSupabaseConfigStatus } from '../../services/supabase';
 import { useArenaPreferences } from '../../stores';
+
+const DevSupabaseConnectionDiagnostic = import.meta.env.DEV
+  ? lazy(() =>
+      import('../../components/dev/SupabaseConnectionDiagnostic').then((mod) => ({
+        default: mod.SupabaseConnectionDiagnostic,
+      })),
+    )
+  : null;
 
 const ROUTE_QUICK_LINKS = [
   { path: '/teacher', label: 'Teacher Hub' },
@@ -110,6 +119,12 @@ export function HomePage() {
         }
         description={supabaseStatus.message}
       />
+
+      {import.meta.env.DEV && DevSupabaseConnectionDiagnostic ? (
+        <Suspense fallback={null}>
+          <DevSupabaseConnectionDiagnostic />
+        </Suspense>
+      ) : null}
 
       <section className="space-y-4">
         <div className="flex items-center gap-2">
