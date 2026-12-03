@@ -23,23 +23,15 @@ export type GameMode =
   | 'mystery-challenge';
 
 export type QuestionType =
-  | 'multiple_choice'
-  | 'true_false'
-  | 'short_answer'
-  | 'sequence'
-  | 'matching'
-  | 'ordering';
+  'multiple_choice' | 'true_false' | 'short_answer' | 'sequence' | 'matching' | 'ordering';
 
 export type CompetitionMode = 'individual' | 'team_battle';
 
 export type RoomStatus =
-  | 'draft'
-  | 'waiting'
-  | 'starting'
-  | 'in_progress'
-  | 'between_questions'
-  | 'completed'
-  | 'closed';
+  'draft' | 'waiting' | 'starting' | 'in_progress' | 'between_questions' | 'completed' | 'closed';
+
+/** Matches PostgreSQL enum `public.player_connection_status` (Migration 01). */
+export type PlayerConnectionStatus = 'active' | 'reconnecting' | 'disconnected' | 'kicked';
 
 export type GradeLevel = 'elementary' | 'junior_high' | 'senior_high';
 
