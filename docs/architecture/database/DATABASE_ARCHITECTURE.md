@@ -1,6 +1,6 @@
-# EduGame Arena — PostgreSQL Database Architecture (Sprint 3B.2B-3 — Concurrency-Hardened Baseline)
+# EduGame Arena — PostgreSQL Database Architecture (Migrations 01–11 & Sprint 3C.2 Edge Function Boundary)
 
-> **Status**: Implementation Baseline — **Migration 01–09** telah diterapkan dan diverifikasi pada **EduGame Arena Staging** (`PostgreSQL 17.12`); RLS policies dijadwalkan pada **Sprint 3B.2C**; database **Main/Production** belum disentuh maupun dimodifikasi.
+> **Status**: Staging Verified (`Sprint 3C.9A`) — **Migrations `01–11`** applied and verified on **`EduGame-Arena-Staging`** (`kpdkjmauvcvjqvhthtcf`, PostgreSQL `17.12`); Sprints `3C.1–3C.6` application features and 6 Edge Functions deployed & verified (`ACTIVE`, `verify_jwt: true`) on Staging; **Production (`scpuprqspcvwwzokdypk`)** has not been linked or modified.
 
 ---
 
@@ -217,3 +217,43 @@ To guarantee that `CHECK (host_auth_id IS NOT NULL OR status = 'closed')`, `CHEC
 
 - Sprint 2 stores drafts in `localStorage` under `edugame_arena_quizzes_v1` with `gt_<uuid>` teacher IDs and `quiz_<uuid>` IDs (`src/services/quizzes/localStorageQuizRepository.ts`).
 - `profiles.legacy_guest_teacher_id` and `quizzes.legacy_local_id` enable idempotent import via `import_local_quizzes` once a Guest Teacher obtains an anonymous `auth.uid()`, enforcing `UNIQUE (owner_auth_id, legacy_local_id) WHERE legacy_local_id IS NOT NULL` to prevent duplicate imports.
+
+### 4.9 Solo Assignments & Edge Function Security Boundary (Migration 11 + Sprint 3C.2)
+
+- **Tables & Enum (`Migration 11`)**: Adds `public.assignment_status` (`'active' | 'closed' | 'archived'`), `public.quiz_assignments` (`8`-character `assignment_code` from the 32-char unambiguous alphabet), and `public.quiz_assignment_attempts` (backed by isolated `rooms`, `game_sessions`, `session_questions`, `session_question_keys`, `room_players`, `player_scores`, `player_answers`, and `score_events` snapshots).
+- **Read vs. Mutation Trust Boundary**:
+  - **Authenticated Read-Only Client RPCs (`EXECUTE` -> `authenticated`):** `open_quiz_assignment(p_assignment_code)`, `get_solo_attempt_state(p_attempt_id)`, and `get_assignment_results(p_assignment_id)` run directly with the caller's JWT via `auth.uid()`, enforcing active-profile checks, owner checks, and zero answer-key exposure (`question_active` omits keys/scores).
+  - **Server-Only Mutation RPCs (`EXECUTE` -> `service_role` ONLY):** `create_quiz_assignment`, `update_assignment_status`, `start_assignment_attempt`, `submit_solo_answer`, `advance_solo_question`, and `complete_solo_attempt` revoke `PUBLIC`, `anon`, and `authenticated` access completely.
+- **Hardened Edge Function Pipeline (`supabase/functions/`)**:
+  1. Rejects non-`POST` requests (`405`), handles CORS preflight (`OPTIONS`), and requires a `Bearer` JWT (`401` if missing).
+  2. Verifies the token server-side with a user-scoped client (`userClient.auth.getUser()`), returning HTTP `401` on invalid or expired sessions.
+  3. Rejects spoofed client actor identity fields (`actorAuthId`, `p_actor_auth_id`, `teacherAuthId`, `studentAuthId`) with HTTP `403 actor_mismatch` and validates request parameters before invoking PostgreSQL.
+  4. Invokes the target `service_role` RPC using a separate privileged client reading `SUPABASE_SERVICE_ROLE_KEY` exclusively from Edge Function environment secrets, passing `p_actor_auth_id := verifiedUser.id`.
+  5. Maps PostgreSQL error tokens (`42501`, `P0002`, `P0001`, `22023`) into sanitized HTTP error payloads (`403`, `404`, `409`, `422`, `400`, `503`) without exposing secrets or raw internals. Frontend service (`src/services/assignments/assignmentService.ts`) never receives service-role keys and never silently retries non-idempotent mutations.
+
+---
+
+## 5. Staging Verification Record & Production Preflight (`Sprint 3C.7–3C.9A`)
+
+- **Staging Environment (`kpdkjmauvcvjqvhthtcf` / `EduGame-Arena-Staging`)**:
+  - **Deployed Edge Functions (`ACTIVE`, `version: 1`, `verify_jwt: true`)**: `create-quiz-assignment`, `update-assignment-status`, `start-assignment-attempt`, `submit-solo-answer`, `advance-solo-question`, `complete-solo-attempt`.
+  - **Auth & CORS**: `external.anonymous_users = true` on Staging; `EDUGAME_ALLOWED_ORIGINS` set to `http://localhost:5173`.
+  - **Live 3-Session API/RPC Integration (`PASS` — 14/14 scenarios)**: Verified isolated `Teacher`, `Student`, and `Unauthorized` sessions across quiz creation, assignment code creation, student discovery, single-player solo start, mid-game Teacher `in_progress` score masking, reload/resume state RPC (`get_solo_attempt_state`), attempt completion, Teacher final results, actor spoofing rejection (`403`), cross-user isolation (`42501`/`403`), direct client service-RPC blocking (`42501`), and `closed` assignment rejection (`409 assignment_closed`).
+- **Manual Browser Verification Status in Microsoft Edge (`PARTIAL — Solo & Teacher Flows Verified`)**:
+  - **PASS (Confirmed Manually in Microsoft Edge)**:
+    - Teacher quiz creation and assignment creation.
+    - Student independent solo gameplay (single participant).
+    - Teacher Results displays `in_progress` attempts while Student is playing, and keeps Student activity visible when playing again.
+    - Student `F5` browser refresh/resume restores gameplay correctly.
+    - Student completion and final scorecard work correctly.
+    - Teacher can view completed Student results.
+    - Closed assignments reject new Student attempts.
+  - **NOT VERIFIED IN BROWSER UI**:
+    - Unauthorized cross-user UI flows (`Profile C` browser check remains unverified in browser UI; cross-user `42501`/`403` enforcement verified via live 3-session API/RPC integration and Vitest handler tests).
+- **Post-Cleanup Staging Verification (`Sprint 3C.9F–3C.12`)**:
+  - **Hardened Logical Backup (`Sprint 3C.9F`)**: Validated in an isolated `PostgreSQL 17.12` environment (`kpdkjmauvcvjqvhthtcf-2026-12-05T00-17-43Z`; `30/30` `auth.users` + `323/323` `public` rows restored atomically with `0` skipped `INSERT`s, exact PK/FK/JSONB parity, and platform exception `rls_auto_enable()`). Logical application-data recovery is verified; **full Supabase disaster recovery** (Auth passwords/tokens/sessions, `storage`, `realtime`, `vault`, Edge secrets, and GoTrue JWT issuance) remains **NOT VERIFIED** — see [PRODUCTION_DEPLOYMENT_RUNBOOK.md](../../PRODUCTION_DEPLOYMENT_RUNBOOK.md#L152-L198).
+  - **Approved Tier 1 Cleanup (`Sprint 3C.11`)**: Executed atomically in a single Staging transaction (`7` `game_sessions`, `7` `rooms`, `9` `quiz_assignments`, `9` `quizzes`, `25` `auth.users` deleted directly; cascading cleanly to `15` `session_questions`, `15` `session_question_keys`, `9` `player_answers`, `7` `player_scores`, `9` `score_events`, `7` `quiz_assignment_attempts`, `7` `room_players`, `19` `quiz_questions`, `46` `question_options`, and `24` `profiles`).
+  - **Retained Staging Baseline (`0` FK Orphans)**: Preserved Tier 2 manual browser fixtures (`PPLK9DEY`, `ACH2PNYB`), Migration 11 concurrency baseline (`MGM6SR5R`, `TDUPEN2U`), and 2 ambiguous pre-existing anonymous accounts (`4115330a-...`, `dedc448e-...`) — leaving `5` `auth.users`, `3` `profiles`, `4` `quizzes`, `10` `quiz_questions`, `30` `question_options`, `4` `quiz_assignments`, `6` `quiz_assignment_attempts`, `6` `rooms`, `6` `room_players`, `6` `game_sessions`, `15` `session_questions`, `15` `session_question_keys`, `11` `player_answers`, `6` `player_scores`, and `11` `score_events`.
+  - **Post-Cleanup Non-Destructive Smoke Test (`Sprint 3C.12`)**: Verified all 6 retained attempt ownership tuples, Teacher `PPLK9DEY`/`ACH2PNYB` `get_assignment_results`, Student `open_quiz_assignment`/`get_solo_attempt_state`, RLS/privilege denials (`42501`/`0` rows), Edge gateway unauthenticated `401`, and `0` remaining Tier 1 UUIDs.
+- **Production Baseline (`scpuprqspcvwwzokdypk` / `edugame-arena`)**:
+  - Read-only CLI inspection confirms `"linked": false`, **zero** deployed Edge Functions (`[]`), and no `EDUGAME_ALLOWED_ORIGINS` secret configured. Production remains **undeployed and untouched**; see [PRODUCTION_DEPLOYMENT_RUNBOOK.md](../../PRODUCTION_DEPLOYMENT_RUNBOOK.md) for preflight, Migration `01–11` compatibility checks, Auth policy gate, origin setup, smoke checks, backup scope, and rollback procedures.

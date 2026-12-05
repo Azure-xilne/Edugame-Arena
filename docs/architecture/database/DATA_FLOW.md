@@ -1,9 +1,10 @@
-# EduGame Arena — End-to-End Data Flows (Sprint 3B.2C-4 Contract Alignment)
+# EduGame Arena — End-to-End Data Flows (Migrations 01–11 & Sprint 3C.2 Alignment)
 
 > **Status**:
 >
-> - **Implemented & Verified Staging (`PostgreSQL 17.12`):** **Migration `01–10`** (schema, triggers, hardening, Identity/Quiz/Room/Team RPCs Migration `08–09`, dan RLS policies Migration `10`). Database **Main/Production** belum diubah.
-> - **Planned / Not Yet Implemented:** Migration `11` (`realtime.messages` RLS), folder `supabase/functions/`, Edge Functions, gameplay lifecycle RPCs (`Sprint 3B.2B-4`), serta migration terpisah pasca-Migration `11` untuk `service_role` wrapper & pencabutan direct `authenticated` `EXECUTE` pada `leave_room` dan `assign_team`.
+> - **Implemented & Verified Staging (`PostgreSQL 17.12`):** **Migrations `01–11`** (core schema, hardening, Identity/Quiz/Room/Team RPCs, RLS policies Migration `10`, and Solo Assignments/Play Migration `11`). Database **Main/Production** has not been modified.
+> - **Implemented Application Foundation (Sprint 3C.1–3C.2):** Auth bootstrap & cloud quiz sync (`src/services/supabase/authBootstrap.ts`, `src/services/quizzes/`), six hardened Solo Assignment Edge Functions (`supabase/functions/`), and typed `AssignmentService` (`src/services/assignments/`).
+> - **Planned / Not Yet Implemented:** Live multiplayer classroom Edge Functions (`create_room`, `join_room_by_code`, gameplay round lifecycle), `realtime.messages` RLS, assignment/solo frontend UI, and Edge Function live Staging deployment.
 
 ---
 
@@ -34,6 +35,25 @@ sequenceDiagram
         DB->>Auth: Delete profiles & auth.users cleanly without FK/CHECK failure
     end
 ```
+
+### Sprint 3C.1 Application Sync, Auth Bootstrap & Fallback Architecture
+
+1. **Auth & Profile Bootstrap (`src/services/supabase/authBootstrap.ts`)**:
+   - `bootstrapSupabaseProfile` verifies an active session (using `auth.getSession()` + `auth.getUser()`) or initiates `signInAsAnonymousGuest` (`guest_teacher` / `guest_player`) when no session exists yet.
+   - Concurrent React renders and repeated mounts are deduplicated in-flight and per active `userId`. If an established session disappears or unexpectedly switches user IDs, bootstrap halts with `'session_expired'` or `'identity_mismatch'` rather than silently swapping identities.
+   - Immediately invokes `upsert_my_profile` (linking any existing `gt_...` local identifier from `peekGuestTeacherProfile` for `guest_teacher` only) and validates `profile.id === userId` before permitting cloud quiz operations.
+   - If Supabase Anonymous Sign-Ins are disabled on the backend, `'disabled_in_dashboard'` is surfaced directly without bypass attempts.
+2. **Profile Lifecycle & Server Ownership**:
+   - `public.profiles` stores `is_anonymous`, UI hint `last_role_hint`, and `legacy_guest_teacher_id`; direct client `UPDATE` is revoked so all mutations run via `upsert_my_profile`. Accounts with `deletion_pending_at IS NOT NULL` reject quiz/assignment mutations cleanly.
+3. **Local-to-Cloud Quiz Import & ID Mapping (`src/services/quizzes/supabaseQuizRepository.ts`)**:
+   - Sprint 2 local draft IDs (`quiz_...`) are not PostgreSQL UUIDs and are never sent directly as cloud `save_quiz` row IDs for creation.
+   - Unmapped local drafts are imported through `import_local_quizzes` (in batches of up to 50), which persists `(owner_auth_id, legacy_local_id)` under `quizzes_owner_legacy_local_uidx` so retries remain idempotent without creating duplicates.
+   - Returned `legacyLocalId -> quizId` mappings are cached per `authUserId` in `CloudQuizMappingStore` (`edugame_arena_cloud_quiz_mappings_v1`). Subsequent loads, edits (`save_quiz`), duplicates, and deletions (`soft_delete_quiz`) always operate on the authoritative Supabase UUID.
+4. **Repository Selection & Fallback Behavior (`src/services/quizzes/quizSyncService.ts`)**:
+   - `TeacherQuizSyncService` coordinates `SupabaseQuizRepository` (cloud primary) and `LocalStorageQuizRepository` (`src/services/quizzes/localStorageQuizRepository.ts`):
+     - **Missing env / Disabled anonymous auth / Profile failure / Network loss:** Falls back transparently to local browser storage, preserves local drafts untouched, and tags UI results as `persistence: 'local_only'` with explicit recovery notices (never claiming a cloud save succeeded).
+     - **Partial import failures:** Successfully imported drafts use cloud UUIDs while failed local drafts stay intact in `localStorage` and remain visible under `syncState = 'partial_import'`.
+     - **Validation or authorization rejection (`22023` / `42501`):** Surfaces the error directly and does not silently fall back to `localStorage`.
 
 ---
 
@@ -125,3 +145,49 @@ sequenceDiagram
     EF->>DB: Set phase='finished', status='completed', ended_at=clock_timestamp()
     EF->>RT: Server Broadcast session:completed (roomId, sessionId, competitionMode, phase: 'finished', endedAt, emittedAt)
 ```
+
+---
+
+## 4. Solo Assignments & Edge Function Flow _(Implemented Sprint 3C.2–3C.6; Staging Verified Sprint 3C.7–3C.8)_
+
+```mermaid
+sequenceDiagram
+    participant T as Teacher Browser
+    participant S as Student Browser
+    participant Auth as Supabase Auth / Read RPCs (authenticated)
+    participant EF as Solo Edge Functions (JWT + service_role)
+    participant DB as PostgreSQL (Migration 11)
+
+    T->>Auth: bootstrapSupabaseProfile(guest_teacher) + save_quiz / import_local_quizzes
+    T->>EF: POST /create-quiz-assignment [Authorization: Bearer JWT]
+    EF->>Auth: userClient.auth.getUser() -> verifiedUser.id (401 if invalid; 403 if spoofed actor)
+    EF->>DB: create_quiz_assignment(p_actor_auth_id = verifiedUser.id, ...) [service_role]
+    DB-->>T: { assignmentId, assignmentCode, status: 'active', ... }
+
+    S->>Auth: bootstrapSupabaseProfile(guest_player)
+    S->>Auth: RPC open_quiz_assignment(p_assignment_code) [authenticated -> auth.uid()]
+    Auth-->>S: Assignment metadata + attemptsRemaining + activeAttempt (zero answer keys)
+
+    S->>EF: POST /start-assignment-attempt [Authorization: Bearer JWT]
+    EF->>Auth: userClient.auth.getUser() -> verifiedUser.id
+    EF->>DB: start_assignment_attempt(p_actor_auth_id, ...) [service_role] -> snapshot keys privately
+    DB-->>S: Initial question or resumed state (question_review / question_active)
+
+    S->>EF: POST /submit-solo-answer [attemptId, sessionQuestionId, submittedAnswer]
+    EF->>DB: submit_solo_answer(p_actor_auth_id, ...) [service_role] -> grade via session_question_keys
+    DB-->>S: Review feedback + score update
+
+    opt Next question / reload recovery / final completion
+        S->>Auth: RPC get_solo_attempt_state(attemptId) [authenticated -> reconnect read]
+        S->>EF: POST /advance-solo-question -> advance_solo_question(p_actor_auth_id, ...)
+        S->>EF: POST /complete-solo-attempt -> complete_solo_attempt(p_actor_auth_id, ...)
+    end
+
+    T->>Auth: RPC get_assignment_results(assignmentId) [authenticated -> teacher owner only]
+    T->>EF: POST /update-assignment-status [status: 'active' | 'closed' | 'archived']
+    EF->>DB: update_assignment_status(p_actor_auth_id, ...) [service_role]
+```
+
+- **Read-Only vs. Service-Role Mutation Boundary (`src/services/assignments/assignmentService.ts`)**:
+  - `openQuizAssignment`, `getSoloAttemptState`, `getAssignmentResults`, and `listTeacherAssignments` invoke `authenticated` RPCs / RLS `SELECT` directly with the user's JWT.
+  - `createQuizAssignment`, `updateAssignmentStatus`, `startAssignmentAttempt`, `submitSoloAnswer`, `advanceSoloQuestion`, and `completeSoloAttempt` invoke their respective Edge Functions without passing any client actor ID and without silently retrying non-idempotent mutations on network failures.
