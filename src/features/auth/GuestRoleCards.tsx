@@ -46,12 +46,17 @@ export function GuestRoleCards() {
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <Link to="/join" className={getButtonClasses('blue', 'md')}>
-            Go to Join Screen
-          </Link>
+          <div className="flex flex-wrap gap-2">
+            <Link to="/solo" className={getButtonClasses('purple', 'md')}>
+              Open Assignment (8-Char Code)
+            </Link>
+            <Link to="/join" className={getButtonClasses('blue', 'md')}>
+              Go to Join Screen
+            </Link>
+          </div>
           <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#4b5563]">
             <ShieldCheck className="h-4 w-4 text-[#2563eb]" />
-            Supabase Anonymous Auth in Sprint 3
+            Self-paced solo or live room play
           </span>
         </div>
       </Card>

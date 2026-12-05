@@ -1,5 +1,14 @@
-import { useMemo, useState } from 'react';
-import { ArrowLeft, CheckCircle2, Gamepad2, Layers, Lock, PlusCircle, Save } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Cloud,
+  Gamepad2,
+  Layers,
+  Lock,
+  PlusCircle,
+  Save,
+} from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Badge, Button, Card, Input, StatusNotice, getButtonClasses } from '../../components/ui';
 import { GameCatalogGrid } from '../../features/quizzes/GameCatalogGrid';
@@ -15,11 +24,12 @@ import type {
   GameMode,
   GradeLevel,
   Question,
+  Quiz,
   QuizStatus,
 } from '../../features/quizzes/types';
 import { evaluateGameTemplateCompatibility, getGameById } from '../../games';
 import { quizDraftInputSchema } from '../../schemas/quiz';
-import { quizRepository } from '../../services/quizzes';
+import { teacherQuizSyncService, type SaveTeacherQuizResult } from '../../services/quizzes';
 import { formatShortDateTime } from '../../utils/format';
 
 interface FormDraftState {
@@ -49,54 +59,33 @@ function buildInitialDraft(templateParam: string | null): FormDraftState {
   };
 }
 
-function loadInitialEditorState(quizIdParam: string | null, templateParam: string | null) {
-  if (!quizIdParam) {
-    return {
-      editingQuizId: null as string | null,
-      missingQuizError: null as string | null,
-      draft: buildInitialDraft(templateParam),
-    };
-  }
-
-  const existing = quizRepository.getQuiz(quizIdParam);
-  if (!existing) {
-    return {
-      editingQuizId: null as string | null,
-      missingQuizError: `No saved quiz was found with ID "${quizIdParam}" in this browser's storage.`,
-      draft: buildInitialDraft(templateParam),
-    };
-  }
-
+function quizToDraftState(quiz: Quiz): FormDraftState {
   return {
-    editingQuizId: existing.id,
-    missingQuizError: null as string | null,
-    draft: {
-      title: existing.title,
-      description: existing.description,
-      subject: existing.subject,
-      gradeLevel: existing.gradeLevel,
-      gameMode: existing.gameMode,
-      competitionMode: existing.competitionMode,
-      status: existing.status,
-      questions: existing.questions,
-    },
+    title: quiz.title,
+    description: quiz.description,
+    subject: quiz.subject,
+    gradeLevel: quiz.gradeLevel,
+    gameMode: quiz.gameMode,
+    competitionMode: quiz.competitionMode,
+    status: quiz.status,
+    questions: quiz.questions,
   };
 }
 
 export function TeacherCreatePage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const [createdQuizId, setCreatedQuizId] = useState<string | null>(null);
+  const [savedQuizId, setSavedQuizId] = useState<string | null>(null);
   const quizIdParam = searchParams.get('quizId');
   const templateParam = searchParams.get('template');
 
   const editorKey =
-    quizIdParam && quizIdParam !== createdQuizId
+    quizIdParam && quizIdParam !== savedQuizId
       ? `edit:${quizIdParam}`
       : `new:${templateParam ?? ''}`;
 
-  const handleCreated = (newId: string) => {
-    setCreatedQuizId(newId);
-    setSearchParams({ quizId: newId }, { replace: true });
+  const handleResolvedQuizId = (resolvedId: string) => {
+    setSavedQuizId(resolvedId);
+    setSearchParams({ quizId: resolvedId }, { replace: true });
   };
 
   return (
@@ -104,7 +93,7 @@ export function TeacherCreatePage() {
       key={editorKey}
       quizIdParam={quizIdParam}
       templateParam={templateParam}
-      onCreated={handleCreated}
+      onResolvedQuizId={handleResolvedQuizId}
     />
   );
 }
@@ -112,22 +101,71 @@ export function TeacherCreatePage() {
 function TeacherQuizEditor({
   quizIdParam,
   templateParam,
-  onCreated,
+  onResolvedQuizId,
 }: {
   quizIdParam: string | null;
   templateParam: string | null;
-  onCreated: (newId: string) => void;
+  onResolvedQuizId: (resolvedId: string) => void;
 }) {
-  const initial = useState(() => loadInitialEditorState(quizIdParam, templateParam))[0];
-  const [editingQuizId, setEditingQuizId] = useState<string | null>(initial.editingQuizId);
-  const [missingQuizError] = useState<string | null>(initial.missingQuizError);
-  const [draft, setDraft] = useState<FormDraftState>(initial.draft);
+  const [editingQuizId, setEditingQuizId] = useState<string | null>(quizIdParam);
+  const [persistenceSource, setPersistenceSource] = useState<'cloud' | 'local' | null>(null);
+  const [loadedQuizParam, setLoadedQuizParam] = useState<string | null>(null);
+  const isLoadingQuiz = Boolean(quizIdParam) && loadedQuizParam !== quizIdParam;
+  const [isSaving, setIsSaving] = useState(false);
+  const [missingQuizError, setMissingQuizError] = useState<string | null>(null);
+  const [loadWarning, setLoadWarning] = useState<string | null>(null);
+  const [draft, setDraft] = useState<FormDraftState>(() => buildInitialDraft(templateParam));
   const [showTemplatePicker, setShowTemplatePicker] = useState(false);
 
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [questionErrors, setQuestionErrors] = useState<Record<number, string[]>>({});
   const [summaryErrors, setSummaryErrors] = useState<string[]>([]);
-  const [savedNotice, setSavedNotice] = useState<{ title: string; savedAt: string } | null>(null);
+  const [savedNotice, setSavedNotice] = useState<{
+    tone: 'ready' | 'warning';
+    title: string;
+    description: string;
+    savedAt: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!quizIdParam) {
+      return;
+    }
+
+    let active = true;
+    teacherQuizSyncService.loadQuizForEditor(quizIdParam).then((result) => {
+      if (!active) return;
+
+      if (result.quiz) {
+        setEditingQuizId(result.quiz.id);
+        setPersistenceSource(result.source === 'cloud' ? 'cloud' : 'local');
+        setDraft(quizToDraftState(result.quiz));
+        setMissingQuizError(null);
+        setLoadWarning(
+          result.warningMessage
+            ? result.requiredDashboardAction
+              ? `${result.warningMessage} ${result.requiredDashboardAction}`
+              : result.warningMessage
+            : null,
+        );
+        if (result.resolvedCloudId && result.resolvedCloudId !== quizIdParam) {
+          onResolvedQuizId(result.resolvedCloudId);
+        }
+      } else {
+        setEditingQuizId(null);
+        setMissingQuizError(
+          result.warningMessage ??
+            `No saved quiz was found with ID "${quizIdParam}" in Supabase or local browser storage.`,
+        );
+      }
+
+      setLoadedQuizParam(quizIdParam);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [quizIdParam, onResolvedQuizId]);
 
   const compatibility = useMemo(
     () =>
@@ -187,7 +225,9 @@ function TeacherQuizEditor({
     }));
   };
 
-  const handleSave = (overrideStatus?: QuizStatus) => {
+  const handleSave = async (overrideStatus?: QuizStatus) => {
+    if (isSaving) return;
+
     const targetStatus = overrideStatus ?? draft.status;
     const normalizedQuestions = draft.questions.map((q, index) => ({
       ...q,
@@ -230,45 +270,69 @@ function TeacherQuizEditor({
     setFieldErrors({});
     setQuestionErrors({});
     setSummaryErrors([]);
+    setIsSaving(true);
 
     try {
-      if (editingQuizId) {
-        const updated = quizRepository.updateQuiz(editingQuizId, {
+      const result: SaveTeacherQuizResult = await teacherQuizSyncService.saveQuiz({
+        editingQuizId,
+        input: {
           ...validation.data,
           gameMode: validation.data.gameMode as GameMode,
-        });
-        setDraft((prev) => ({
-          ...prev,
-          status: updated.status,
-          questions: updated.questions,
-        }));
+        },
+      });
+
+      const wasNewOrIdChanged = editingQuizId !== result.quiz.id;
+      setEditingQuizId(result.quiz.id);
+      setLoadedQuizParam(result.quiz.id);
+      setPersistenceSource(result.persistence === 'cloud' ? 'cloud' : 'local');
+      setDraft((prev) => ({
+        ...prev,
+        status: result.quiz.status,
+        questions: result.quiz.questions,
+      }));
+
+      if (wasNewOrIdChanged) {
+        onResolvedQuizId(result.quiz.id);
+      }
+
+      if (result.persistence === 'cloud') {
+        setLoadWarning(null);
         setSavedNotice({
-          title: `Updated "${updated.title}"`,
-          savedAt: updated.updatedAt,
+          tone: 'ready',
+          title: `${result.statusTitle}: "${result.quiz.title}"`,
+          description: result.statusMessage,
+          savedAt: result.quiz.updatedAt,
         });
       } else {
-        const created = quizRepository.createQuiz({
-          ...validation.data,
-          gameMode: validation.data.gameMode as GameMode,
-        });
-        setEditingQuizId(created.id);
-        setDraft((prev) => ({
-          ...prev,
-          status: created.status,
-          questions: created.questions,
-        }));
-        onCreated(created.id);
+        const desc = result.requiredDashboardAction
+          ? `${result.statusMessage} ${result.requiredDashboardAction}`
+          : result.statusMessage;
         setSavedNotice({
-          title: `Created "${created.title}"`,
-          savedAt: created.updatedAt,
+          tone: 'warning',
+          title: `${result.statusTitle}: "${result.quiz.title}"`,
+          description: desc,
+          savedAt: result.quiz.updatedAt,
         });
       }
     } catch (error) {
-      setSummaryErrors([
-        error instanceof Error ? error.message : 'Unable to save quiz to localStorage.',
-      ]);
+      setSavedNotice(null);
+      setSummaryErrors([error instanceof Error ? error.message : 'Unable to save quiz.']);
+    } finally {
+      setIsSaving(false);
     }
   };
+
+  if (isLoadingQuiz) {
+    return (
+      <Card accent="blue" className="mx-auto max-w-xl space-y-3">
+        <Badge tone="blue">Loading Quiz</Badge>
+        <h1 className="text-2xl font-bold text-[#1e1b4b]">Fetching Quiz From Library</h1>
+        <p className="text-sm text-[#4b5563]">
+          Bootstrapping Supabase session and loading authoritative quiz data...
+        </p>
+      </Card>
+    );
+  }
 
   if (missingQuizError) {
     return (
@@ -293,10 +357,16 @@ function TeacherQuizEditor({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <Badge tone="coral">{editingQuizId ? 'Editing Saved Draft' : 'New Quiz Builder'}</Badge>
+            <Badge tone="coral">{editingQuizId ? 'Editing Quiz' : 'New Quiz Builder'}</Badge>
             <Badge tone={draft.status === 'ready' ? 'success' : 'yellow'}>
               Status: {draft.status === 'ready' ? 'Ready' : 'Draft'}
             </Badge>
+            {persistenceSource ? (
+              <Badge tone={persistenceSource === 'cloud' ? 'blue' : 'yellow'}>
+                <Cloud className="h-3 w-3" />
+                {persistenceSource === 'cloud' ? 'Cloud Synced' : 'Local Only'}
+              </Badge>
+            ) : null}
           </div>
           <h1 className="mt-2 text-3xl font-bold text-[#1e1b4b]">
             {editingQuizId ? 'Edit Educational Quiz' : 'Create Educational Game'}
@@ -311,26 +381,58 @@ function TeacherQuizEditor({
             <ArrowLeft className="h-4 w-4" />
             Quiz Library
           </Link>
-          <Button variant="yellow" size="md" onClick={() => handleSave('draft')}>
+          <Button
+            variant="yellow"
+            size="md"
+            disabled={isSaving}
+            onClick={() => handleSave('draft')}
+          >
             <Save className="h-4 w-4" />
-            Save Draft
+            {isSaving ? 'Saving...' : 'Save Draft'}
           </Button>
-          <Button variant="purple" size="md" onClick={() => handleSave('ready')}>
+          <Button
+            variant="purple"
+            size="md"
+            disabled={isSaving}
+            onClick={() => handleSave('ready')}
+          >
             <CheckCircle2 className="h-4 w-4" />
-            Save as Ready
+            {isSaving ? 'Saving...' : 'Save as Ready'}
           </Button>
         </div>
       </div>
 
+      {loadWarning ? (
+        <StatusNotice
+          tone="warning"
+          title="Editing Local Draft Copy (Cloud Sync Inactive)"
+          description={loadWarning}
+        />
+      ) : null}
+
       {savedNotice ? (
         <StatusNotice
-          tone="ready"
+          tone={savedNotice.tone}
           title={`${savedNotice.title} (${formatShortDateTime(savedNotice.savedAt)})`}
-          description="Saved to this browser's localStorage. You can refresh this page or return to the Quiz Library at any time. Cloud sync arrives in Sprint 3."
+          description={savedNotice.description}
           action={
-            <Link to="/teacher/quizzes" className={getButtonClasses('outline', 'sm')}>
-              View in Library
-            </Link>
+            <div className="flex flex-wrap gap-2">
+              {savedNotice.tone === 'ready' &&
+              persistenceSource === 'cloud' &&
+              editingQuizId &&
+              draft.status === 'ready' &&
+              draft.gameMode === 'quick-quiz' ? (
+                <Link
+                  to={`/teacher/assignments/new?quizId=${encodeURIComponent(editingQuizId)}`}
+                  className={getButtonClasses('purple', 'sm')}
+                >
+                  Create Assignment
+                </Link>
+              ) : null}
+              <Link to="/teacher/quizzes" className={getButtonClasses('outline', 'sm')}>
+                View in Library
+              </Link>
+            </div>
           }
         />
       ) : null}
@@ -340,7 +442,7 @@ function TeacherQuizEditor({
           className="rounded-3xl border-2 border-[#e11d48] bg-[#fff1f2] p-4 text-sm text-[#be123c]"
           role="alert"
         >
-          <p className="font-bold">Please fix these fields before saving:</p>
+          <p className="font-bold">Please fix these issues before saving:</p>
           <ul className="mt-1.5 list-disc pl-5 space-y-0.5 text-xs font-semibold">
             {summaryErrors.map((err, idx) => (
               <li key={idx}>{err}</li>
@@ -352,7 +454,11 @@ function TeacherQuizEditor({
       <Card accent="purple" className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xl font-bold text-[#1e1b4b]">1. Quiz Details &amp; Template</h2>
-          <Badge tone="neutral">Saved locally in browser</Badge>
+          <Badge tone={persistenceSource === 'cloud' ? 'blue' : 'neutral'}>
+            {persistenceSource === 'cloud'
+              ? 'Synced to Supabase cloud'
+              : 'Cloud-first with local fallback'}
+          </Badge>
         </div>
 
         <div className="grid gap-4 md:grid-cols-2">
@@ -541,17 +647,27 @@ function TeacherQuizEditor({
 
       <Card accent="blue" className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-xs font-medium text-[#4b5563]">
-          Drafts save locally to this browser&apos;s <code>localStorage</code>. Cloud sync arrives
-          in Sprint 3.
+          Saves directly to Supabase when authenticated, or preserves drafts locally with an
+          explicit sync warning if cloud persistence is offline or disabled.
         </p>
         <div className="flex flex-wrap gap-2.5">
-          <Button variant="yellow" size="md" onClick={() => handleSave('draft')}>
+          <Button
+            variant="yellow"
+            size="md"
+            disabled={isSaving}
+            onClick={() => handleSave('draft')}
+          >
             <Save className="h-4 w-4" />
-            Save Draft
+            {isSaving ? 'Saving...' : 'Save Draft'}
           </Button>
-          <Button variant="purple" size="md" onClick={() => handleSave('ready')}>
+          <Button
+            variant="purple"
+            size="md"
+            disabled={isSaving}
+            onClick={() => handleSave('ready')}
+          >
             <CheckCircle2 className="h-4 w-4" />
-            Save as Ready
+            {isSaving ? 'Saving...' : 'Save as Ready'}
           </Button>
         </div>
       </Card>

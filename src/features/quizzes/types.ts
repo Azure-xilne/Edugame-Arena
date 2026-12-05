@@ -15,6 +15,8 @@ export type SupportedV1QuestionType = Extract<QuestionType, 'multiple_choice' | 
 export interface Quiz {
   id: string;
   teacherId: string;
+  legacyLocalId?: string;
+  persistenceSource?: 'cloud' | 'local';
   title: string;
   description: string;
   subject: string;

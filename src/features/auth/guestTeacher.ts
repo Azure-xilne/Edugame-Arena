@@ -22,10 +22,47 @@ function getSafeStorage(storage?: Storage): Storage | null {
 }
 
 /**
+ * Non-mutating lookup for an existing locally persisted Guest Teacher profile.
+ * Returns null if no legacy local profile exists yet or if storage is invalid.
+ */
+export function peekGuestTeacherProfile(storage?: Storage): GuestTeacherProfile | null {
+  const store = getSafeStorage(storage);
+  if (!store) return null;
+
+  try {
+    const raw = store.getItem(GUEST_TEACHER_STORAGE_KEY);
+    if (!raw) return null;
+
+    const parsed = JSON.parse(raw) as Partial<GuestTeacherProfile>;
+    if (
+      typeof parsed.teacherId === 'string' &&
+      parsed.teacherId.trim().length > 0 &&
+      typeof parsed.createdAt === 'string'
+    ) {
+      return {
+        teacherId: parsed.teacherId,
+        displayName:
+          typeof parsed.displayName === 'string' && parsed.displayName.trim().length > 0
+            ? parsed.displayName
+            : 'Guest Teacher',
+        createdAt: parsed.createdAt,
+      };
+    }
+  } catch {
+    return null;
+  }
+
+  return null;
+}
+
+/**
  * Retrieves or creates a locally persisted Guest Teacher identifier without requiring registration.
  * Device/browser-local in Sprint 2; maps to Supabase Anonymous Auth in Sprint 3.
  */
 export function getOrCreateGuestTeacherProfile(storage?: Storage): GuestTeacherProfile {
+  const existing = peekGuestTeacherProfile(storage);
+  if (existing) return existing;
+
   const store = getSafeStorage(storage);
   const fallbackProfile: GuestTeacherProfile = {
     teacherId: generateGuestTeacherId(),
@@ -34,29 +71,6 @@ export function getOrCreateGuestTeacherProfile(storage?: Storage): GuestTeacherP
   };
 
   if (!store) return fallbackProfile;
-
-  try {
-    const raw = store.getItem(GUEST_TEACHER_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<GuestTeacherProfile>;
-      if (
-        typeof parsed.teacherId === 'string' &&
-        parsed.teacherId.trim().length > 0 &&
-        typeof parsed.createdAt === 'string'
-      ) {
-        return {
-          teacherId: parsed.teacherId,
-          displayName:
-            typeof parsed.displayName === 'string' && parsed.displayName.trim().length > 0
-              ? parsed.displayName
-              : 'Guest Teacher',
-          createdAt: parsed.createdAt,
-        };
-      }
-    }
-  } catch {
-    // Recover cleanly if stored guest teacher profile was corrupted.
-  }
 
   try {
     store.setItem(GUEST_TEACHER_STORAGE_KEY, JSON.stringify(fallbackProfile));

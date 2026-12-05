@@ -37,7 +37,11 @@ export function JoinRoomPage() {
           <p className="font-bold text-[#1e1b4b]">No Student Account Required</p>
           <p>
             EduGame Arena is designed for elementary, junior high, and senior high classrooms.
-            Students join using only a room code and nickname once live rooms are enabled.
+            Students join live multiplayer rooms with a 6-character code, or use{' '}
+            <Link to="/solo" className="font-bold text-[#7c3aed] underline">
+              Solo Assignments
+            </Link>{' '}
+            for 8-character self-paced assignment codes.
           </p>
         </div>
       </Card>

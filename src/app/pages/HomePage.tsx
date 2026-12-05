@@ -60,6 +60,9 @@ export function HomePage() {
               <Link to="/teacher" className={getButtonClasses('purple', 'lg')}>
                 Host as Guest Teacher
               </Link>
+              <Link to="/solo" className={getButtonClasses('blue', 'lg')}>
+                Open Solo Assignment
+              </Link>
               <Link to="/join" className={getButtonClasses('yellow', 'lg')}>
                 Join with Room Code
               </Link>

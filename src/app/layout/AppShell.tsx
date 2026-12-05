@@ -9,7 +9,9 @@ const NAV_LINKS = [
   { to: '/', label: 'Arena Home', end: true },
   { to: '/teacher', label: 'Teacher Hub', end: true },
   { to: '/teacher/quizzes', label: 'Quizzes', end: true },
+  { to: '/teacher/assignments', label: 'Assignments', end: false },
   { to: '/teacher/create', label: 'Create', end: true },
+  { to: '/solo', label: 'Solo Play', end: false },
   { to: '/join', label: 'Join Room', end: true },
 ];
 
