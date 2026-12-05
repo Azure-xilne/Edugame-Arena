@@ -6,6 +6,19 @@ const migrationModules = import.meta.glob<string>('../../../supabase/migrations/
   eager: true,
 });
 
+const verificationModules = import.meta.glob<string>(
+  [
+    '../../../supabase/tests/concurrent_room_and_team_harness.mjs',
+    '../../../supabase/tests/concurrent_solo_assignment_harness.mjs',
+    '../../../supabase/tests/assignments_and_solo_play_verification.sql',
+  ],
+  {
+    query: '?raw',
+    import: 'default',
+    eager: true,
+  },
+);
+
 const EXPECTED_CORE_TABLES = [
   'profiles',
   'quizzes',
@@ -48,17 +61,28 @@ describe('Sprint 3B.2A SQL migration foundation (static structure checks)', () =
       '20261127211008_identity_and_quiz_rpcs.sql',
       '20261127211009_room_and_team_rpcs.sql',
       '20261127211010_rls_policies.sql',
+      '20261127211011_assignments_and_solo_play.sql',
     ]);
   });
 
-  it('creates all 14 core domain tables plus 1 idempotency infrastructure table with RLS enabled and zero policies in migrations 01-09', () => {
+  it('creates all 14 core domain tables plus 1 idempotency infrastructure table with RLS enabled and zero policies in migrations 01-09, and adds 2 Solo V1 tables in migration 11', () => {
     const createdTables = Array.from(
       allSql.matchAll(/CREATE TABLE public\.([a-z_]+)\s*\(/g),
       (match) => match[1],
     );
-    expect(createdTables).toEqual([...EXPECTED_CORE_TABLES, ...EXPECTED_INFRA_TABLES]);
+    expect(createdTables).toEqual([
+      ...EXPECTED_CORE_TABLES,
+      ...EXPECTED_INFRA_TABLES,
+      'quiz_assignments',
+      'quiz_assignment_attempts',
+    ]);
 
-    for (const table of [...EXPECTED_CORE_TABLES, ...EXPECTED_INFRA_TABLES]) {
+    for (const table of [
+      ...EXPECTED_CORE_TABLES,
+      ...EXPECTED_INFRA_TABLES,
+      'quiz_assignments',
+      'quiz_assignment_attempts',
+    ]) {
       expect(allSql).toContain(`ALTER TABLE public.${table} ENABLE ROW LEVEL SECURITY;`);
     }
 
@@ -236,6 +260,83 @@ describe('Sprint 3B.2A SQL migration foundation (static structure checks)', () =
     );
   });
 
+  it('implements Solo V1 assignments & self-paced play schema, R4 lock order, SHA-256 advisory bigint lock, RLS, and least-privilege grants in migration 11', () => {
+    const migration11 =
+      entries.find((e) => e.filename === '20261127211011_assignments_and_solo_play.sql')?.sql ?? '';
+    const migration11NoComments = migration11.replace(/--.*$/gm, '');
+    expect(migration11.length).toBeGreaterThan(0);
+
+    const expectedFunctions = [
+      'public.fn_generate_assignment_code',
+      'private.fn_solo_attempt_advisory_key',
+      'private.fn_calculate_quick_quiz_score',
+      'private.rls_is_assignment_teacher',
+      'private.rls_can_student_read_assigned_quiz',
+      'public.create_quiz_assignment',
+      'public.update_assignment_status',
+      'public.open_quiz_assignment',
+      'public.start_assignment_attempt',
+      'public.submit_solo_answer',
+      'public.advance_solo_question',
+      'public.complete_solo_attempt',
+      'public.get_solo_attempt_state',
+      'public.get_assignment_results',
+    ];
+    for (const fn of expectedFunctions) {
+      expect(migration11).toContain(`CREATE OR REPLACE FUNCTION ${fn}(`);
+      expect(migration11).toContain(`REVOKE ALL ON FUNCTION ${fn}(`);
+    }
+
+    // Mandatory R4 architecture checks
+    expect(migration11).toContain('CREATE TYPE public.assignment_status AS ENUM');
+    expect(migration11).toContain('REFERENCES public.quizzes(id) ON DELETE CASCADE');
+    expect(migration11).toContain('REFERENCES public.room_players(id, room_id)');
+    expect(migration11).toContain('quiz_assignment_attempts_one_active_uidx');
+    expect(migration11).toContain('WHERE student_auth_id IS NOT NULL');
+    expect(migration11).toContain('pg_catalog.pg_advisory_xact_lock(');
+    expect(migration11).toContain('pg_catalog.get_byte(v_digest, 0)');
+    expect(migration11).toContain('(-(9223372036854775807::bigint) - 1)');
+    expect(migration11NoComments).not.toMatch(/::bit\(64\)/i);
+    expect(migration11NoComments).not.toMatch(/pg_catalog\.COALESCE/i);
+    expect(migration11NoComments).not.toMatch(/SET\s+CONSTRAINTS\s+ALL/i);
+    expect(migration11).toContain("SET search_path = ''");
+    expect(migration11).toContain('FROM public.quizzes q');
+
+    // Sprint 3B.2I hardening assertions:
+    // 1. CRITICAL-01: Transaction-safe persisted expiration / termination payload (never rolled back via RAISE EXCEPTION)
+    expect(migration11).toContain("'terminated', true");
+    expect(migration11).toContain("'reason', 'attempt_terminated'");
+    const terminationMatches = migration11.match(/'reason', 'attempt_terminated'/g) ?? [];
+    expect(terminationMatches.length).toBe(4);
+    expect(migration11).not.toContain('Assignment or live session was terminated.');
+
+    // 2. HIGH-02: start_assignment_attempt re-validates game_mode & question types before room creation
+    const startAttemptMatch = migration11.match(
+      /CREATE OR REPLACE FUNCTION public\.start_assignment_attempt[\s\S]*?CREATE OR REPLACE FUNCTION public\.submit_solo_answer/,
+    );
+    expect(startAttemptMatch).not.toBeNull();
+    expect(startAttemptMatch?.[0]).toContain("v_quiz.game_mode <> 'quick-quiz'::public.game_mode");
+    expect(startAttemptMatch?.[0]).toContain('unsupported_question_type');
+    // MEDIUM-02: start_assignment_attempt resume payload populates review & score
+    expect(startAttemptMatch?.[0]).toContain("'review', v_review");
+    expect(startAttemptMatch?.[0]).toContain("'score', v_score_json");
+
+    // 3. MEDIUM-03: advance_solo_question & complete_solo_attempt reset current_streak = 0 on timed timeout
+    const streakResetMatches = migration11.match(/SET current_streak = 0/g) ?? [];
+    expect(streakResetMatches.length).toBeGreaterThanOrEqual(2);
+
+    const createdPolicies = Array.from(
+      migration11.matchAll(/CREATE POLICY ([a-z0-9_]+)\s+ON public\.([a-z_]+)/g),
+      (match) => `${match[2]}.${match[1]}`,
+    );
+    expect(createdPolicies).toEqual([
+      'quiz_assignments.quiz_assignments_select_teacher',
+      'quiz_assignments.quiz_assignments_select_participant',
+      'quiz_assignment_attempts.quiz_assignment_attempts_select_student',
+      'quiz_assignment_attempts.quiz_assignment_attempts_select_teacher',
+    ]);
+  });
+
   it('enforces critical composite FKs, partial unique room_code, deferrable order constraints, and score checks', () => {
     expect(allSql).toContain('rooms_active_code_uidx');
     expect(allSql).toContain("WHERE status NOT IN ('completed', 'closed')");
@@ -255,5 +356,52 @@ describe('Sprint 3B.2A SQL migration foundation (static structure checks)', () =
     );
     expect(allSql).toContain('CHECK (is_correct = true OR total_points_awarded = 0)');
     expect(allSql).toContain('fn_prepare_profile_deletion');
+  });
+
+  it('keeps Solo V1 verification SQL and concurrent harness aligned with tracker API, save_quiz schema, and full Sprint 3B.2I/3B.2K coverage', () => {
+    const getVerificationFile = (name: string) =>
+      Object.entries(verificationModules).find(([path]) => path.endsWith(`/${name}`))?.[1] ?? '';
+
+    const roomHarness = getVerificationFile('concurrent_room_and_team_harness.mjs');
+    const soloHarness = getVerificationFile('concurrent_solo_assignment_harness.mjs');
+    const soloSqlTest = getVerificationFile('assignments_and_solo_play_verification.sql');
+
+    expect(roomHarness.length).toBeGreaterThan(0);
+    expect(soloHarness.length).toBeGreaterThan(0);
+    expect(soloSqlTest.length).toBeGreaterThan(0);
+
+    // 1. Concurrency harness uses actual createBackendTracker().register() API & cleanup lifecycle
+    expect(roomHarness).toContain('register(identity, label)');
+    expect(soloHarness).toContain("tracker.register(identityA, 'clientA')");
+    expect(soloHarness).toContain("tracker.register(identityB, 'clientB')");
+    expect(soloHarness).not.toContain('registerBackend');
+    expect(soloHarness).toContain('isExecutedAsMain(import.meta.url)');
+    expect(soloHarness).toContain("endClientGracefully(admin, 5000, 'admin')");
+    expect(soloHarness).toContain("endClientGracefully(cleanupClient, 5000, 'fixture-cleanup')");
+    // Test #12 checks persisted DB status outside the if/else race branches
+    const test12Match = soloHarness.match(/\/\/ 4\. Test #12[\s\S]*?\/\/ 5\. Test #13/);
+    expect(test12Match).not.toBeNull();
+    expect(test12Match?.[0]).toContain('FROM public.quiz_assignment_attempts WHERE id = $1');
+    expect(test12Match?.[0]).toContain("assert.equal(persistedAttempt.status, 'expired'");
+
+    // 2. SQL verification script avoids invalid UUID-to-jsonb coercion & invalid save_quiz keys
+    expect(soloSqlTest).not.toContain('SELECT * INTO v_assign_tdel_active');
+    expect(soloSqlTest).not.toContain('acceptedAnswers');
+    expect(soloSqlTest).toContain("'correctAnswer', jsonb_build_array('Paris')");
+
+    // 3. Timed advance_solo_question streak reset + unsupported game_mode coverage
+    expect(soloSqlTest).toContain('v_assign_timed_adv');
+    expect(soloSqlTest).toContain(
+      'advancing past unanswered timed Q1 must reset current_streak to 0',
+    );
+    expect(soloSqlTest).toContain('"gameMode": "true-false"');
+    expect(soloSqlTest).toContain(
+      'start_assignment_attempt must reject quiz edited to unsupported game_mode (22023)',
+    );
+    expect(soloSqlTest).toContain('SELECT status INTO v_persisted_status');
+    expect(soloSqlTest).toContain(
+      "IF (v_state_active->>'review') IS NOT NULL OR (v_state_active->>'score') IS NOT NULL THEN",
+    );
+    expect(soloSqlTest).not.toMatch(/->'[a-zA-Z0-9_]+'\s+IS\s+(?:NOT\s+)?NULL/);
   });
 });
