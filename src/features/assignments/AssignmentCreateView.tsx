@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -9,10 +10,12 @@ import {
   FileCheck2,
   RefreshCw,
   Send,
+  ShieldAlert,
   SlidersHorizontal,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { Badge, Button, Card, Input, StatusNotice, getButtonClasses } from '../../components/ui';
+import { getGameById, getGameCapability } from '../../games';
 import type { CreateQuizAssignmentResult } from '../../services/assignments';
 import type { TeacherQuizLibraryState } from '../../services/quizzes';
 import { formatAssignmentCodeDisplay } from '../../utils/assignmentCode';
@@ -36,6 +39,9 @@ export interface AssignmentCreateViewProps {
   createdAssignment: CreateQuizAssignmentResult | null;
   copiedCode: boolean;
   copyMessage: string | null;
+  isImportingQuarantined?: boolean;
+  quarantineActionMessage?: string | null;
+  onConfirmImportQuarantined?: (draftIds: string[]) => void | Promise<void>;
   onRetrySync: () => void;
   onChangeForm: (updater: (prev: AssignmentFormState) => AssignmentFormState) => void;
   onSubmit: () => void;
@@ -55,13 +61,20 @@ export function AssignmentCreateView({
   createdAssignment,
   copiedCode,
   copyMessage,
+  isImportingQuarantined = false,
+  quarantineActionMessage,
+  onConfirmImportQuarantined,
   onRetrySync,
   onChangeForm,
   onSubmit,
   onCopyCode,
   onCreateAnother,
 }: AssignmentCreateViewProps) {
+  const [selectedQuarantineIds, setSelectedQuarantineIds] = useState<string[]>([]);
+  const [confirmQuarantineOwnership, setConfirmQuarantineOwnership] = useState(false);
+
   const allQuizzes = libraryState?.quizzes ?? [];
+  const quarantinedDrafts = libraryState?.quarantinedDrafts ?? [];
   const classifiedQuizzes = allQuizzes.map((quiz) => ({
     quiz,
     eligibility: evaluateQuizAssignmentEligibility(quiz),
@@ -71,6 +84,9 @@ export function AssignmentCreateView({
     .map((entry) => entry.quiz);
   const ineligibleQuizzes = classifiedQuizzes.filter((entry) => !entry.eligibility.eligible);
   const selectedQuiz = eligibleQuizzes.find((quiz) => quiz.id === form.quizId) ?? null;
+  const selectedQuizSupportsShuffleOptions = selectedQuiz
+    ? getGameCapability(selectedQuiz.gameMode).supportsShuffleOptions
+    : true;
 
   const isCloudBlocked = libraryState !== null && !libraryState.isCloudActive;
 
@@ -184,8 +200,8 @@ export function AssignmentCreateView({
           <Badge tone="purple">Teacher Assignments</Badge>
           <h1 className="mt-2 text-3xl font-bold text-[#1e1b4b]">Create Cloud Assignment</h1>
           <p className="text-sm text-[#4b5563]">
-            Turn a Ready Quick Quiz from your Supabase cloud library into an 8-character solo
-            assignment code.
+            Turn a Ready Quick Quiz or True or False quiz from your Supabase cloud library into an
+            8-character solo assignment code.
           </p>
         </div>
 
@@ -264,8 +280,8 @@ export function AssignmentCreateView({
               <h2 className="text-xl font-bold text-[#1e1b4b]">No Eligible Cloud Quizzes Found</h2>
               <p className="text-sm text-[#4b5563]">
                 Assignments require a quiz synced to Supabase with status <strong>Ready</strong>,
-                game mode <strong>Quick Quiz</strong>, and at least one Multiple Choice or
-                True/False question. Local-only or Draft quizzes cannot be assigned.
+                game mode <strong>Quick Quiz</strong> or <strong>True or False</strong>, and valid
+                questions. Local-only or Draft quizzes cannot be assigned.
               </p>
             </div>
           </div>
@@ -274,7 +290,7 @@ export function AssignmentCreateView({
               Open Quiz Library
             </Link>
             <Link to="/teacher/create" className={getButtonClasses('outline', 'md')}>
-              Create Ready Quick Quiz
+              Create Ready Quiz
             </Link>
           </div>
         </Card>
@@ -304,12 +320,13 @@ export function AssignmentCreateView({
           >
             <option value="">
               {eligibleQuizzes.length === 0
-                ? 'No eligible cloud Ready Quick Quizzes available'
+                ? 'No eligible cloud Ready Quick Quiz or True or False quizzes available'
                 : 'Choose a cloud quiz...'}
             </option>
             {eligibleQuizzes.map((quiz) => (
               <option key={quiz.id} value={quiz.id}>
-                {quiz.title} ({quiz.subject} · {quiz.questions.length} Qs)
+                {quiz.title} ({getGameById(quiz.gameMode)?.name ?? quiz.gameMode} · {quiz.subject} ·{' '}
+                {quiz.questions.length} Qs)
               </option>
             ))}
           </select>
@@ -506,18 +523,27 @@ export function AssignmentCreateView({
               Shuffle questions
             </label>
 
-            <label className="inline-flex items-center gap-2 cursor-pointer">
+            <label
+              className={`inline-flex items-center gap-2 ${
+                selectedQuizSupportsShuffleOptions
+                  ? 'cursor-pointer'
+                  : 'opacity-60 cursor-not-allowed'
+              }`}
+            >
               <input
                 type="checkbox"
-                checked={form.shuffleOptions}
-                disabled={isSubmitting}
+                checked={selectedQuizSupportsShuffleOptions && form.shuffleOptions}
+                disabled={!selectedQuizSupportsShuffleOptions || isSubmitting}
                 onChange={(e) => {
                   const checked = e.target.checked;
                   onChangeForm((prev) => ({ ...prev, shuffleOptions: checked }));
                 }}
                 className="h-4 w-4 rounded accent-[#7c3aed]"
               />
-              Shuffle answer options
+              <span>
+                Shuffle answer options
+                {!selectedQuizSupportsShuffleOptions ? ' (fixed for True or False)' : ''}
+              </span>
             </label>
           </div>
         </div>
@@ -537,6 +563,105 @@ export function AssignmentCreateView({
           </Button>
         </div>
       </Card>
+
+      {quarantineActionMessage ? (
+        <StatusNotice
+          tone="info"
+          title="Quarantine Recovery Update"
+          description={quarantineActionMessage}
+        />
+      ) : null}
+
+      {libraryState?.isCloudActive && quarantinedDrafts.length > 0 ? (
+        <Card accent="yellow" className="space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-sm font-bold text-[#1e1b4b]">
+                <ShieldAlert className="h-4 w-4 text-[#b45309]" />
+                Quarantined Local Drafts ({quarantinedDrafts.length})
+              </div>
+              <p className="text-xs text-[#4b5563]">
+                These local drafts do not have verified ownership metadata and cannot be assigned
+                until you explicitly confirm and import them into your Cloud Library.
+              </p>
+            </div>
+            <Link
+              to="/teacher/quizzes#quarantine-recovery"
+              className={getButtonClasses('outline', 'sm')}
+            >
+              Manage in Quiz Library
+            </Link>
+          </div>
+
+          <ul className="space-y-2 text-xs">
+            {quarantinedDrafts.map((draft) => {
+              const checked = selectedQuarantineIds.includes(draft.id);
+              return (
+                <li
+                  key={draft.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#fde68a] bg-[#fffbeb] px-3 py-2"
+                >
+                  <label className="flex items-center gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={isImportingQuarantined}
+                      onChange={() =>
+                        setSelectedQuarantineIds((prev) =>
+                          prev.includes(draft.id)
+                            ? prev.filter((id) => id !== draft.id)
+                            : [...prev, draft.id],
+                        )
+                      }
+                      className="h-4 w-4 rounded accent-[#7c3aed]"
+                    />
+                    <span className="font-bold text-[#1e1b4b]">{draft.title}</span>
+                    <span className="text-[#4b5563]">
+                      ({draft.questions.length} Qs &middot; {draft.status})
+                    </span>
+                  </label>
+                  <Badge tone="yellow">Quarantined</Badge>
+                </li>
+              );
+            })}
+          </ul>
+
+          {onConfirmImportQuarantined ? (
+            <div className="space-y-2.5 pt-2 border-t border-[#fde68a]">
+              <label className="flex items-start gap-2 text-xs font-semibold text-[#1e1b4b] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmQuarantineOwnership}
+                  disabled={isImportingQuarantined}
+                  onChange={(e) => setConfirmQuarantineOwnership(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded accent-[#7c3aed]"
+                />
+                <span>
+                  I confirm the selected local draft(s) belong to me and should be imported into my
+                  Cloud Library.
+                </span>
+              </label>
+              <Button
+                variant="purple"
+                size="sm"
+                disabled={
+                  !confirmQuarantineOwnership ||
+                  selectedQuarantineIds.length === 0 ||
+                  isImportingQuarantined
+                }
+                onClick={async () => {
+                  const ids = [...selectedQuarantineIds];
+                  await onConfirmImportQuarantined(ids);
+                  setSelectedQuarantineIds([]);
+                  setConfirmQuarantineOwnership(false);
+                }}
+              >
+                {isImportingQuarantined ? 'Importing Selected...' : 'Confirm & Import Selected'}
+              </Button>
+            </div>
+          ) : null}
+        </Card>
+      ) : null}
 
       {ineligibleQuizzes.length > 0 ? (
         <Card accent="none" className="space-y-3">

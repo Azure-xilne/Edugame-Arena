@@ -9,12 +9,17 @@ import type {
 
 export type QuizStatus = 'draft' | 'ready';
 
+export type LocalQuizOwnershipStatus = 'verified_auth_user' | 'unverified_local_recovery';
+
 /** V1 Quiz Creator supports Multiple Choice and True/False; other engine types are future-reserved. */
 export type SupportedV1QuestionType = Extract<QuestionType, 'multiple_choice' | 'true_false'>;
 
 export interface Quiz {
   id: string;
   teacherId: string;
+  ownerAuthId?: string;
+  ownershipStatus?: LocalQuizOwnershipStatus;
+  createdInSessionId?: string;
   legacyLocalId?: string;
   persistenceSource?: 'cloud' | 'local';
   title: string;
@@ -31,6 +36,9 @@ export interface Quiz {
 
 export interface CreateQuizInput {
   teacherId?: string;
+  ownerAuthId?: string;
+  ownershipStatus?: LocalQuizOwnershipStatus;
+  createdInSessionId?: string;
   title: string;
   description?: string;
   subject: string;
@@ -42,6 +50,9 @@ export interface CreateQuizInput {
 }
 
 export interface UpdateQuizInput {
+  ownerAuthId?: string;
+  ownershipStatus?: LocalQuizOwnershipStatus;
+  createdInSessionId?: string;
   title?: string;
   description?: string;
   subject?: string;

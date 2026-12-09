@@ -10,7 +10,8 @@ import type {
   StartAssignmentAttemptResult,
   SubmitSoloAnswerResult,
 } from '../../services/assignments';
-import type { RoomStatus } from '../../game-engine/contracts';
+import type { GameMode, RoomStatus } from '../../game-engine/contracts';
+import { isRegisteredGameMode } from '../../games';
 import type { EnginePhase, SoloAttemptStatus } from '../../services/supabase/types';
 import { isValidAssignmentCodeFormat, normalizeAssignmentCode } from '../../utils/assignmentCode';
 
@@ -71,6 +72,7 @@ export interface ActiveSoloAttemptViewState {
   resumed: boolean;
   phase: EnginePhase;
   roomStatus: RoomStatus;
+  gameMode?: GameMode;
   currentQuestionIndex: number;
   totalQuestions: number;
   enforceQuestionTimer: boolean;
@@ -79,6 +81,19 @@ export interface ActiveSoloAttemptViewState {
   review: SoloQuestionReview | null;
   score: SoloScoreSummary | null;
   completion: SoloCompletionSummary | null;
+}
+
+export function resolveSoloAttemptGameMode(
+  configSnapshot?: Record<string, unknown>,
+  explicitGameMode?: unknown,
+): GameMode {
+  if (isRegisteredGameMode(explicitGameMode)) {
+    return explicitGameMode;
+  }
+  if (isRegisteredGameMode(configSnapshot?.gameMode)) {
+    return configSnapshot.gameMode;
+  }
+  return 'quick-quiz';
 }
 
 export function validateSoloCodeInput(rawCode: string): {
@@ -249,6 +264,7 @@ export function mapStartAttemptResultToViewState(
       resumed: true,
       phase: res.phase,
       roomStatus: res.roomStatus,
+      gameMode: 'quick-quiz',
       currentQuestionIndex: 0,
       totalQuestions: 0,
       enforceQuestionTimer: false,
@@ -274,6 +290,7 @@ export function mapStartAttemptResultToViewState(
     resumed: res.resumed,
     phase: res.phase,
     roomStatus: res.roomStatus,
+    gameMode: resolveSoloAttemptGameMode(res.configSnapshot, res.gameMode),
     currentQuestionIndex: res.currentQuestionIndex,
     totalQuestions: res.totalQuestions,
     enforceQuestionTimer: Boolean(res.configSnapshot?.enforceQuestionTimer === true),
@@ -331,6 +348,7 @@ export function mapAttemptStateRpcToViewState(
     resumed: true,
     phase: res.phase,
     roomStatus: res.roomStatus,
+    gameMode: resolveSoloAttemptGameMode(res.configSnapshot, res.gameMode),
     currentQuestionIndex: res.currentQuestionIndex,
     totalQuestions: res.totalQuestions,
     enforceQuestionTimer: Boolean(res.configSnapshot?.enforceQuestionTimer === true),
@@ -420,6 +438,7 @@ export function applyAdvancedQuestionToViewState(
     ...prev,
     phase: res.phase,
     roomStatus: res.roomStatus,
+    gameMode: resolveSoloAttemptGameMode({ gameMode: prev.gameMode }, res.gameMode),
     currentQuestionIndex: res.currentQuestionIndex,
     totalQuestions: res.totalQuestions,
     question: res.question,

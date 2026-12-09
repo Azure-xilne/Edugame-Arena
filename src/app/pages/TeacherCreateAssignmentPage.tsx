@@ -30,6 +30,8 @@ export function TeacherCreateAssignmentPage() {
   );
   const [copiedCode, setCopiedCode] = useState(false);
   const [copyMessage, setCopyMessage] = useState<string | null>(null);
+  const [isImportingQuarantined, setIsImportingQuarantined] = useState(false);
+  const [quarantineActionMessage, setQuarantineActionMessage] = useState<string | null>(null);
 
   const applyLoadedLibrary = useCallback(
     (state: TeacherQuizLibraryState) => {
@@ -133,6 +135,30 @@ export function TeacherCreateAssignmentPage() {
     setCopyMessage(null);
   };
 
+  const handleConfirmImportQuarantined = async (draftIds: string[]) => {
+    if (!libraryState?.isCloudActive || !libraryState.authUserId || draftIds.length === 0) return;
+    setIsImportingQuarantined(true);
+    setQuarantineActionMessage(null);
+    setSubmitError(null);
+    try {
+      const result = await teacherQuizSyncService.importQuarantinedDraftsWithConfirmation({
+        draftIds,
+        confirmedByUser: true,
+        targetAuthUserId: libraryState.authUserId,
+      });
+      applyLoadedLibrary(result.libraryState);
+      setQuarantineActionMessage(
+        `Imported ${result.importSummary.importedCount} quarantined draft(s) into your Cloud Library.`,
+      );
+    } catch (error) {
+      setQuarantineActionMessage(
+        error instanceof Error ? error.message : 'Unable to import quarantined drafts.',
+      );
+    } finally {
+      setIsImportingQuarantined(false);
+    }
+  };
+
   return (
     <AssignmentCreateView
       isLoading={isLoading}
@@ -146,6 +172,9 @@ export function TeacherCreateAssignmentPage() {
       createdAssignment={createdAssignment}
       copiedCode={copiedCode}
       copyMessage={copyMessage}
+      isImportingQuarantined={isImportingQuarantined}
+      quarantineActionMessage={quarantineActionMessage}
+      onConfirmImportQuarantined={handleConfirmImportQuarantined}
       onRetrySync={reloadLibrary}
       onChangeForm={setForm}
       onSubmit={handleSubmit}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   BookOpen,
   ClipboardList,
@@ -8,6 +9,7 @@ import {
   FileText,
   FolderKanban,
   Gamepad2,
+  LogOut,
   PlusCircle,
   RefreshCw,
   Send,
@@ -17,28 +19,64 @@ import {
 import { Link } from 'react-router-dom';
 import { Badge, Button, Card, StatusNotice, getButtonClasses } from '../../components/ui';
 import { evaluateQuizAssignmentEligibility } from '../../features/assignments';
-import { getOrCreateGuestTeacherProfile } from '../../features/auth';
+import {
+  executeSwitchTeacherSignOut,
+  peekGuestTeacherProfile,
+  signOutAndResetProfileBootstrap,
+} from '../../features/auth';
 import { getGameById } from '../../games';
 import { teacherQuizSyncService, type TeacherQuizLibraryState } from '../../services/quizzes';
 import { formatGradeLevelLabel, formatShortDateTime } from '../../utils/format';
 
 export function TeacherDashboardPage() {
-  const [teacherProfile] = useState(() => getOrCreateGuestTeacherProfile());
+  const [teacherProfile, setTeacherProfile] = useState(() => peekGuestTeacherProfile());
   const [libraryState, setLibraryState] = useState<TeacherQuizLibraryState | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [isSwitchingTeacher, setIsSwitchingTeacher] = useState(false);
+  const [switchNotice, setSwitchNotice] = useState<{
+    tone: 'ready' | 'warning';
+    title: string;
+    description: string;
+  } | null>(null);
 
-  const loadLibrary = useCallback(async () => {
+  const loadLibrary = useCallback(async (): Promise<TeacherQuizLibraryState> => {
     setIsLoading(true);
     const nextState = await teacherQuizSyncService.loadQuizzes();
     setLibraryState(nextState);
+    setTeacherProfile(peekGuestTeacherProfile());
     setIsLoading(false);
+    return nextState;
   }, []);
+
+  const handleSwitchTeacherSignOut = async () => {
+    if (isSwitchingTeacher) return;
+    setIsSwitchingTeacher(true);
+    setSwitchNotice(null);
+    try {
+      const outcome = await executeSwitchTeacherSignOut({
+        signOutFn: () => signOutAndResetProfileBootstrap(),
+        onResetBeforeReload: () => {
+          setLibraryState(null);
+          setTeacherProfile(peekGuestTeacherProfile());
+        },
+        reloadLibraryFn: loadLibrary,
+      });
+      setSwitchNotice({
+        tone: outcome.tone,
+        title: outcome.title,
+        description: outcome.description,
+      });
+    } finally {
+      setIsSwitchingTeacher(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
     teacherQuizSyncService.loadQuizzes().then((nextState) => {
       if (!active) return;
       setLibraryState(nextState);
+      setTeacherProfile(peekGuestTeacherProfile());
       setIsLoading(false);
     });
     return () => {
@@ -68,16 +106,20 @@ export function TeacherDashboardPage() {
             <div className="flex flex-wrap items-center gap-2">
               <Badge tone="purple">
                 <UserCheck className="h-3.5 w-3.5" />
-                {teacherProfile.displayName}
+                {teacherProfile?.displayName ?? 'Guest Teacher'}
               </Badge>
               {libraryState?.isCloudActive && libraryState.authUserId ? (
                 <Badge tone="blue">
                   <Cloud className="h-3.5 w-3.5" />
                   Cloud ID: {libraryState.authUserId.slice(0, 8)}
                 </Badge>
-              ) : (
+              ) : teacherProfile ? (
                 <span className="rounded-full bg-[#f3f1ff] px-3 py-1 font-mono text-[11px] font-bold text-[#5b21b6]">
                   Local ID: {teacherProfile.teacherId.slice(0, 14)}
+                </span>
+              ) : (
+                <span className="rounded-full bg-[#f3f1ff] px-3 py-1 font-mono text-[11px] font-bold text-[#5b21b6]">
+                  Session Pending
                 </span>
               )}
             </div>
@@ -101,6 +143,15 @@ export function TeacherDashboardPage() {
               <FolderKanban className="h-5 w-5" />
               Quiz Library
             </Link>
+            <Button
+              variant="ghost"
+              size="lg"
+              onClick={handleSwitchTeacherSignOut}
+              disabled={isSwitchingTeacher || isLoading}
+            >
+              <LogOut className="h-5 w-5" />
+              {isSwitchingTeacher ? 'Switching...' : 'Switch Teacher / Sign Out'}
+            </Button>
           </div>
         </div>
       </section>
@@ -127,6 +178,31 @@ export function TeacherDashboardPage() {
                 Retry Cloud Sync
               </Button>
             ) : undefined
+          }
+        />
+      ) : null}
+
+      {switchNotice ? (
+        <StatusNotice
+          tone={switchNotice.tone}
+          title={switchNotice.title}
+          description={switchNotice.description}
+        />
+      ) : null}
+
+      {libraryState?.isCloudActive && (libraryState.quarantinedDrafts?.length ?? 0) > 0 ? (
+        <StatusNotice
+          tone="warning"
+          title={`Local Recovery / Quarantine (${libraryState.quarantinedDrafts?.length ?? 0} Draft)`}
+          description="Legacy or unverified browser-local quiz drafts were quarantined and not auto-imported. Review and confirm ownership in Quiz Library before importing into your Cloud Library."
+          action={
+            <Link
+              to="/teacher/quizzes#quarantine-recovery"
+              className={getButtonClasses('outline', 'sm')}
+            >
+              <AlertTriangle className="h-3.5 w-3.5" />
+              Review Quarantined Drafts
+            </Link>
           }
         />
       ) : null}
@@ -269,7 +345,7 @@ export function TeacherDashboardPage() {
                       <span className="text-xs font-semibold text-[#4b5563]">
                         {quiz.persistenceSource !== 'cloud'
                           ? 'Cloud sync required to assign'
-                          : 'Save as Ready Quick Quiz to assign'}
+                          : 'Save Ready Quick Quiz / True or False to assign'}
                       </span>
                     )}
                   </div>

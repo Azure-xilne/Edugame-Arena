@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   ClipboardList,
   Clock,
@@ -8,16 +9,19 @@ import {
   FileText,
   Gamepad2,
   Lock,
+  LogOut,
   Pencil,
   PlusCircle,
   RefreshCw,
   Search,
   Send,
+  ShieldAlert,
   Trash2,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { Badge, Button, Card, Input, StatusNotice, getButtonClasses } from '../../components/ui';
 import { evaluateQuizAssignmentEligibility } from '../../features/assignments';
+import { executeSwitchTeacherSignOut, signOutAndResetProfileBootstrap } from '../../features/auth';
 import { GameCatalogGrid } from '../../features/quizzes/GameCatalogGrid';
 import type { Quiz, QuizStatus } from '../../features/quizzes/types';
 import { getGameById } from '../../games';
@@ -32,6 +36,10 @@ export function TeacherQuizzesPage() {
   const [subjectFilter, setSubjectFilter] = useState<string>('all');
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [busyQuizId, setBusyQuizId] = useState<string | null>(null);
+  const [selectedQuarantineIds, setSelectedQuarantineIds] = useState<string[]>([]);
+  const [confirmQuarantineOwnership, setConfirmQuarantineOwnership] = useState(false);
+  const [isImportingQuarantine, setIsImportingQuarantine] = useState(false);
+  const [isSwitchingTeacher, setIsSwitchingTeacher] = useState(false);
   const [actionMessage, setActionMessage] = useState<{
     tone: 'ready' | 'warning';
     title: string;
@@ -39,11 +47,14 @@ export function TeacherQuizzesPage() {
   } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const refreshQuizzes = useCallback(async () => {
+  const refreshQuizzes = useCallback(async (): Promise<TeacherQuizLibraryState> => {
     setIsLoading(true);
     const nextState = await teacherQuizSyncService.loadQuizzes();
     setLibraryState(nextState);
+    setSelectedQuarantineIds([]);
+    setConfirmQuarantineOwnership(false);
     setIsLoading(false);
+    return nextState;
   }, []);
 
   useEffect(() => {
@@ -126,6 +137,73 @@ export function TeacherQuizzesPage() {
     }
   };
 
+  const quarantinedDrafts = libraryState?.quarantinedDrafts ?? [];
+
+  const toggleQuarantineDraft = (draftId: string) => {
+    setSelectedQuarantineIds((prev) =>
+      prev.includes(draftId) ? prev.filter((id) => id !== draftId) : [...prev, draftId],
+    );
+  };
+
+  const handleConfirmQuarantineImport = async () => {
+    if (
+      !libraryState?.isCloudActive ||
+      !libraryState.authUserId ||
+      !confirmQuarantineOwnership ||
+      selectedQuarantineIds.length === 0 ||
+      isImportingQuarantine
+    ) {
+      return;
+    }
+
+    setIsImportingQuarantine(true);
+    setActionError(null);
+    try {
+      const result = await teacherQuizSyncService.importQuarantinedDraftsWithConfirmation({
+        draftIds: selectedQuarantineIds,
+        confirmedByUser: true,
+        targetAuthUserId: libraryState.authUserId,
+      });
+      setLibraryState(result.libraryState);
+      setSelectedQuarantineIds([]);
+      setConfirmQuarantineOwnership(false);
+      setActionMessage({
+        tone: result.importSummary.failedCount > 0 ? 'warning' : 'ready',
+        title: 'Quarantined Draft Import Complete',
+        description: `Imported ${result.importSummary.importedCount} draft(s) (${result.importSummary.alreadyImportedCount} already mapped, ${result.cleanedLocalIds.length} verified & cleaned from local storage).`,
+      });
+    } catch (error) {
+      setActionError(
+        error instanceof Error ? error.message : 'Unable to import quarantined drafts.',
+      );
+    } finally {
+      setIsImportingQuarantine(false);
+    }
+  };
+
+  const handleSwitchTeacherSignOut = async () => {
+    if (isSwitchingTeacher) return;
+    setIsSwitchingTeacher(true);
+    setActionError(null);
+    try {
+      const outcome = await executeSwitchTeacherSignOut({
+        signOutFn: () => signOutAndResetProfileBootstrap(),
+        onResetBeforeReload: () => {
+          setLibraryState(null);
+          resetFilters();
+        },
+        reloadLibraryFn: refreshQuizzes,
+      });
+      setActionMessage({
+        tone: outcome.tone,
+        title: outcome.title,
+        description: outcome.description,
+      });
+    } finally {
+      setIsSwitchingTeacher(false);
+    }
+  };
+
   const resetFilters = () => {
     setSearchQuery('');
     setStatusFilter('all');
@@ -160,6 +238,15 @@ export function TeacherQuizzesPage() {
             <PlusCircle className="h-4 w-4" />
             Create New Quiz
           </Link>
+          <Button
+            variant="ghost"
+            size="md"
+            onClick={handleSwitchTeacherSignOut}
+            disabled={isSwitchingTeacher || isLoading}
+          >
+            <LogOut className="h-4 w-4" />
+            {isSwitchingTeacher ? 'Switching...' : 'Switch Teacher / Sign Out'}
+          </Button>
         </div>
       </div>
 
@@ -207,6 +294,110 @@ export function TeacherQuizzesPage() {
           title={actionMessage.title}
           description={actionMessage.description}
         />
+      ) : null}
+
+      {libraryState?.isCloudActive && quarantinedDrafts.length > 0 ? (
+        <Card id="quarantine-recovery" accent="yellow" className="space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="h-5 w-5 text-[#b45309]" />
+                <h2 className="text-lg font-bold text-[#1e1b4b]">
+                  Local Recovery / Quarantine ({quarantinedDrafts.length})
+                </h2>
+              </div>
+              <p className="text-xs text-[#4b5563]">
+                These browser-local drafts do not have verified cloud ownership metadata (for
+                example, created before session ownership tracking or after a session reset). To
+                prevent cross-teacher mixing on shared browsers, they are held in Quarantine and not
+                auto-imported.
+              </p>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() =>
+                setSelectedQuarantineIds(
+                  selectedQuarantineIds.length === quarantinedDrafts.length
+                    ? []
+                    : quarantinedDrafts.map((d) => d.id),
+                )
+              }
+              disabled={isImportingQuarantine}
+            >
+              {selectedQuarantineIds.length === quarantinedDrafts.length
+                ? 'Clear Selection'
+                : 'Select All'}
+            </Button>
+          </div>
+
+          <ul className="space-y-2">
+            {quarantinedDrafts.map((draft) => {
+              const checked = selectedQuarantineIds.includes(draft.id);
+              return (
+                <li
+                  key={draft.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#fde68a] bg-[#fffbeb] px-4 py-3"
+                >
+                  <label className="flex items-start gap-3 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={isImportingQuarantine}
+                      onChange={() => toggleQuarantineDraft(draft.id)}
+                      className="mt-1 h-4 w-4 rounded accent-[#7c3aed]"
+                    />
+                    <div className="space-y-0.5">
+                      <span className="font-bold text-sm text-[#1e1b4b]">{draft.title}</span>
+                      <p className="text-xs text-[#4b5563]">
+                        {draft.subject} &middot; {draft.questions.length} question(s) &middot;{' '}
+                        {draft.status === 'ready' ? 'Ready' : 'Draft'} &middot; Modified{' '}
+                        {formatShortDateTime(draft.updatedAt)}
+                      </p>
+                    </div>
+                  </label>
+                  <Badge tone="yellow">Quarantined (Unverified Owner)</Badge>
+                </li>
+              );
+            })}
+          </ul>
+
+          <div className="space-y-3 border-t border-[#fde68a] pt-3">
+            <label className="flex items-start gap-2.5 text-xs font-semibold text-[#1e1b4b] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={confirmQuarantineOwnership}
+                disabled={isImportingQuarantine}
+                onChange={(e) => setConfirmQuarantineOwnership(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded accent-[#7c3aed]"
+              />
+              <span>
+                I confirm that the selected local draft(s) belong to my teacher account and want to
+                import them into my Supabase Cloud Library.
+              </span>
+            </label>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Button
+                variant="purple"
+                size="sm"
+                disabled={
+                  !confirmQuarantineOwnership ||
+                  selectedQuarantineIds.length === 0 ||
+                  isImportingQuarantine
+                }
+                onClick={handleConfirmQuarantineImport}
+              >
+                <AlertTriangle className="h-3.5 w-3.5" />
+                {isImportingQuarantine
+                  ? 'Importing Selected...'
+                  : 'Confirm & Import to My Cloud Account'}
+              </Button>
+              <span className="text-xs text-[#4b5563]">
+                Unselected drafts remain untouched in browser storage.
+              </span>
+            </div>
+          </div>
+        </Card>
       ) : null}
 
       <Card accent="purple" className="space-y-4">
@@ -438,7 +629,13 @@ export function TeacherQuizzesPage() {
                             ? 'Cloud Sync Required'
                             : eligibility.code === 'quiz_not_ready'
                               ? 'Ready Status Required'
-                              : 'Quick Quiz Only'}
+                              : eligibility.code === 'quiz_has_no_questions'
+                                ? 'Questions Required'
+                                : eligibility.code === 'unsupported_question_type'
+                                  ? quiz.gameMode === 'true-false'
+                                    ? 'True/False Only'
+                                    : 'Incompatible Questions'
+                                  : 'Quick Quiz / T-F Only'}
                         </Button>
                       );
                     })()}

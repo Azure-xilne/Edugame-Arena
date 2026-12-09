@@ -1,4 +1,5 @@
 import type { CompetitionMode, GameMode, QuestionType } from '../game-engine/contracts';
+import { getGameCapability } from './capabilities';
 import { getGameById, type GameRegistryEntry } from './registry';
 
 export interface GameTemplateCompatibility {
@@ -10,32 +11,9 @@ export interface GameTemplateCompatibility {
   compatibilityNote: string;
 }
 
-const MODE_RECOMMENDED_QUESTIONS: Record<GameMode, QuestionType[]> = {
-  'quick-quiz': ['multiple_choice', 'true_false'],
-  'true-false': ['true_false'],
-  'word-scramble': ['short_answer'],
-  'fill-the-gap': ['short_answer', 'multiple_choice'],
-  'picture-quiz': ['multiple_choice'],
-  'number-sequence': ['sequence', 'multiple_choice'],
-  'memory-match': ['matching'],
-  'match-it': ['matching'],
-  'logic-challenge': ['multiple_choice', 'short_answer'],
-  'word-search': ['short_answer'],
-  'fastest-finger': ['multiple_choice', 'true_false'],
-  'math-rush': ['multiple_choice', 'short_answer'],
-  'survival-quiz': ['multiple_choice', 'true_false'],
-  'quiz-racing': ['multiple_choice', 'true_false'],
-  'boss-battle': ['multiple_choice', 'true_false'],
-  'put-in-order': ['ordering'],
-  'map-challenge': ['multiple_choice'],
-  'draw-and-guess': ['short_answer'],
-  'word-association': ['short_answer', 'multiple_choice'],
-  'mystery-challenge': ['multiple_choice', 'short_answer'],
-};
-
 /**
  * Evaluates template compatibility with a quiz's question types and competition mode.
- * Never marks a planned game as launchable until its gameplay is genuinely implemented.
+ * Never marks a planned game as launchable until its live gameplay is genuinely implemented.
  */
 export function evaluateGameTemplateCompatibility(
   gameMode: GameMode,
@@ -45,8 +23,9 @@ export function evaluateGameTemplateCompatibility(
   const game = getGameById(gameMode);
   if (!game) return null;
 
+  const capability = getGameCapability(gameMode);
   const isPlayableNow = game.status === 'playable';
-  const recommendedQuestionTypes = MODE_RECOMMENDED_QUESTIONS[gameMode];
+  const recommendedQuestionTypes = [...capability.allowedQuestionTypes];
   const supportsCompetition = game.supportedCompetitionModes.includes(competitionMode);
   const allQuestionsSupported =
     questionTypes.length === 0 || questionTypes.some((qt) => recommendedQuestionTypes.includes(qt));

@@ -102,9 +102,17 @@ export const quizDraftInputSchema = z.object({
     .max(50, 'A single V1 quiz supports up to 50 questions.'),
 });
 
+export const localQuizOwnershipStatusSchema = z.enum([
+  'verified_auth_user',
+  'unverified_local_recovery',
+]);
+
 export const persistedQuizSchema = quizDraftInputSchema.extend({
   id: z.string().trim().min(1),
   teacherId: z.string().trim().min(1),
+  ownerAuthId: z.string().trim().min(1).optional(),
+  ownershipStatus: localQuizOwnershipStatusSchema.optional(),
+  createdInSessionId: z.string().trim().min(1).optional(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime(),
 });

@@ -49,6 +49,7 @@ export class CloudQuizSyncError extends Error {
   readonly category: CloudQuizErrorCategory;
   readonly sqlstate?: string;
   readonly requiredDashboardAction?: string;
+  readonly verifiedAuthUserId?: string;
 
   constructor(
     category: CloudQuizErrorCategory,
@@ -56,6 +57,7 @@ export class CloudQuizSyncError extends Error {
     options?: {
       sqlstate?: string;
       requiredDashboardAction?: string;
+      verifiedAuthUserId?: string;
     },
   ) {
     super(message);
@@ -63,6 +65,7 @@ export class CloudQuizSyncError extends Error {
     this.category = category;
     this.sqlstate = options?.sqlstate;
     this.requiredDashboardAction = options?.requiredDashboardAction;
+    this.verifiedAuthUserId = options?.verifiedAuthUserId;
   }
 }
 
@@ -271,6 +274,8 @@ function mapSelectRowToQuiz(row: SelectQuizRow, fallbackTeacherId: string): Quiz
   return {
     id: row.id,
     teacherId: row.owner_auth_id ?? fallbackTeacherId,
+    ownerAuthId: row.owner_auth_id ?? fallbackTeacherId,
+    ownershipStatus: 'verified_auth_user',
     legacyLocalId: row.legacy_local_id ?? undefined,
     persistenceSource: 'cloud',
     title: row.title,
@@ -316,6 +321,8 @@ function mapRpcQuizToDomainQuiz(rpcQuiz: CloudQuizRpcResponse, fallbackTeacherId
   return {
     id: rpcQuiz.id,
     teacherId: rpcQuiz.ownerAuthId ?? fallbackTeacherId,
+    ownerAuthId: rpcQuiz.ownerAuthId ?? fallbackTeacherId,
+    ownershipStatus: 'verified_auth_user',
     legacyLocalId: rpcQuiz.legacyLocalId ?? undefined,
     persistenceSource: 'cloud',
     title: rpcQuiz.title,
@@ -378,7 +385,10 @@ function buildRpcQuizPayload(
   return result;
 }
 
-function classifySupabaseError(error: { message: string; code?: string }): CloudQuizSyncError {
+function classifySupabaseError(
+  error: { message: string; code?: string },
+  verifiedAuthUserId?: string,
+): CloudQuizSyncError {
   const msg = error.message || 'Cloud quiz request failed.';
   const normalized = msg.toLowerCase();
   const code = error.code;
@@ -390,7 +400,10 @@ function classifySupabaseError(error: { message: string; code?: string }): Cloud
     normalized.includes('enotfound') ||
     normalized.includes('timeout')
   ) {
-    return new CloudQuizSyncError('network_error', msg, { sqlstate: code });
+    return new CloudQuizSyncError('network_error', msg, {
+      sqlstate: code,
+      verifiedAuthUserId,
+    });
   }
 
   if (
@@ -398,11 +411,14 @@ function classifySupabaseError(error: { message: string; code?: string }): Cloud
     normalized.includes('not authorized') ||
     normalized.includes('account_deletion_pending')
   ) {
-    return new CloudQuizSyncError('authorization_error', msg, { sqlstate: code });
+    return new CloudQuizSyncError('authorization_error', msg, {
+      sqlstate: code,
+      verifiedAuthUserId,
+    });
   }
 
   if (code === 'P0002' || normalized.includes('not found') || normalized.includes('quiz_deleted')) {
-    return new CloudQuizSyncError('not_found', msg, { sqlstate: code });
+    return new CloudQuizSyncError('not_found', msg, { sqlstate: code, verifiedAuthUserId });
   }
 
   if (
@@ -411,14 +427,17 @@ function classifySupabaseError(error: { message: string; code?: string }): Cloud
     normalized.includes('required') ||
     normalized.includes('invalid')
   ) {
-    return new CloudQuizSyncError('validation_error', msg, { sqlstate: code });
+    return new CloudQuizSyncError('validation_error', msg, {
+      sqlstate: code,
+      verifiedAuthUserId,
+    });
   }
 
   if (code === 'PGRST301' || normalized.includes('jwt') || normalized.includes('expired')) {
     return new CloudQuizSyncError('session_expired', msg, { sqlstate: code });
   }
 
-  return new CloudQuizSyncError('unknown', msg, { sqlstate: code });
+  return new CloudQuizSyncError('unknown', msg, { sqlstate: code, verifiedAuthUserId });
 }
 
 function mapBootstrapFailureToError(bootstrap: ProfileBootstrapResult): CloudQuizSyncError {
@@ -440,6 +459,7 @@ function mapBootstrapFailureToError(bootstrap: ProfileBootstrapResult): CloudQui
     case 'network_error':
       return new CloudQuizSyncError('network_error', bootstrap.message, {
         sqlstate: bootstrap.errorCode,
+        verifiedAuthUserId: bootstrap.identityVerified ? bootstrap.userId : undefined,
       });
     default:
       return new CloudQuizSyncError('profile_bootstrap_failed', bootstrap.message, {
@@ -565,11 +585,16 @@ export class SupabaseQuizRepository implements CloudQuizRepository {
         .order('updated_at', { ascending: false });
 
       if (error) {
-        throw classifySupabaseError(error);
+        throw classifySupabaseError(error, userId);
       }
 
       const rows = (Array.isArray(data) ? data : []) as unknown as SelectQuizRow[];
-      const activeRows = rows.filter((row) => row.deleted_at === null && row.status !== 'archived');
+      const activeRows = rows.filter(
+        (row) =>
+          row.deleted_at === null &&
+          row.status !== 'archived' &&
+          (!row.owner_auth_id || row.owner_auth_id === userId),
+      );
 
       const discoveredMappings: Array<{ legacyLocalId: string; quizId: string }> = [];
       const quizzes = activeRows.map((row) => {
@@ -587,7 +612,7 @@ export class SupabaseQuizRepository implements CloudQuizRepository {
     } catch (error) {
       if (error instanceof CloudQuizSyncError) throw error;
       const msg = error instanceof Error ? error.message : 'Unable to load cloud quizzes.';
-      throw classifySupabaseError({ message: msg });
+      throw classifySupabaseError({ message: msg }, userId);
     }
   }
 
@@ -659,18 +684,20 @@ export class SupabaseQuizRepository implements CloudQuizRepository {
       });
 
       if (error) {
-        throw classifySupabaseError(error);
+        throw classifySupabaseError(error, userId);
       }
 
       if (!data || typeof data !== 'object') {
-        throw new CloudQuizSyncError('unknown', 'save_quiz returned an empty response.');
+        throw new CloudQuizSyncError('unknown', 'save_quiz returned an empty response.', {
+          verifiedAuthUserId: userId,
+        });
       }
 
       return mapRpcQuizToDomainQuiz(data as unknown as CloudQuizRpcResponse, userId);
     } catch (error) {
       if (error instanceof CloudQuizSyncError) throw error;
       const msg = error instanceof Error ? error.message : 'Unable to save new cloud quiz.';
-      throw classifySupabaseError({ message: msg });
+      throw classifySupabaseError({ message: msg }, userId);
     }
   }
 
@@ -715,18 +742,20 @@ export class SupabaseQuizRepository implements CloudQuizRepository {
       });
 
       if (error) {
-        throw classifySupabaseError(error);
+        throw classifySupabaseError(error, userId);
       }
 
       if (!data || typeof data !== 'object') {
-        throw new CloudQuizSyncError('unknown', 'save_quiz returned an empty response.');
+        throw new CloudQuizSyncError('unknown', 'save_quiz returned an empty response.', {
+          verifiedAuthUserId: userId,
+        });
       }
 
       return mapRpcQuizToDomainQuiz(data as unknown as CloudQuizRpcResponse, userId);
     } catch (error) {
       if (error instanceof CloudQuizSyncError) throw error;
       const msg = error instanceof Error ? error.message : 'Unable to update cloud quiz.';
-      throw classifySupabaseError({ message: msg });
+      throw classifySupabaseError({ message: msg }, userId);
     }
   }
 
@@ -798,10 +827,16 @@ export class SupabaseQuizRepository implements CloudQuizRepository {
     }
   }
 
-  async importLocalQuizzes(drafts: Quiz[]): Promise<ImportLocalQuizzesRpcResponse> {
+  async importLocalQuizzes(
+    drafts: Quiz[],
+    options?: { eligibleDraftIds?: Set<string> },
+  ): Promise<ImportLocalQuizzesRpcResponse> {
     const { client, userId } = await this.ensureAuthenticatedTeacher();
+    const filteredDrafts = options?.eligibleDraftIds
+      ? drafts.filter((draft) => options.eligibleDraftIds!.has(draft.id))
+      : drafts;
 
-    if (drafts.length === 0) {
+    if (filteredDrafts.length === 0) {
       return {
         importedCount: 0,
         alreadyImportedCount: 0,
@@ -817,8 +852,8 @@ export class SupabaseQuizRepository implements CloudQuizRepository {
     const allMappings: ImportLocalQuizMapping[] = [];
     const allFailures: ImportLocalQuizFailure[] = [];
 
-    for (let offset = 0; offset < drafts.length; offset += IMPORT_BATCH_SIZE) {
-      const batch = drafts.slice(offset, offset + IMPORT_BATCH_SIZE);
+    for (let offset = 0; offset < filteredDrafts.length; offset += IMPORT_BATCH_SIZE) {
+      const batch = filteredDrafts.slice(offset, offset + IMPORT_BATCH_SIZE);
       const batchPayload = batch.map((draft) => buildRpcQuizPayload(draft));
 
       try {
@@ -827,7 +862,7 @@ export class SupabaseQuizRepository implements CloudQuizRepository {
         });
 
         if (error) {
-          throw classifySupabaseError(error);
+          throw classifySupabaseError(error, userId);
         }
 
         const result = data as unknown as ImportLocalQuizzesRpcResponse;
@@ -858,7 +893,7 @@ export class SupabaseQuizRepository implements CloudQuizRepository {
         if (error instanceof CloudQuizSyncError) throw error;
         const msg =
           error instanceof Error ? error.message : 'Unable to import local quizzes to Supabase.';
-        throw classifySupabaseError({ message: msg });
+        throw classifySupabaseError({ message: msg }, userId);
       }
     }
 

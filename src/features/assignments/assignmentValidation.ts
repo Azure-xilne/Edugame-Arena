@@ -1,3 +1,8 @@
+import {
+  getGameCapability,
+  isGameModeSoloAssignmentEnabled,
+  validateQuestionTypesForGameMode,
+} from '../../games';
 import type { Quiz } from '../quizzes/types';
 import { isUuid } from '../../services/quizzes/supabaseQuizRepository';
 import type { CreateQuizAssignmentInput } from '../../services/assignments';
@@ -34,8 +39,6 @@ export interface AssignmentValidationResult {
   payload?: CreateQuizAssignmentInput;
 }
 
-const SUPPORTED_SOLO_QUESTION_TYPES = new Set(['multiple_choice', 'true_false']);
-
 export function createDefaultAssignmentFormState(preselectedQuizId = ''): AssignmentFormState {
   return {
     quizId: preselectedQuizId,
@@ -53,9 +56,9 @@ export function createDefaultAssignmentFormState(preselectedQuizId = ''): Assign
 }
 
 /**
- * Verifies client-side that a quiz satisfies every Migration 11 precondition for assignment creation:
- * authoritative cloud UUID (never local-only), status = 'ready', gameMode = 'quick-quiz',
- * >= 1 question, and Multiple Choice / True-False questions only.
+ * Verifies client-side that a quiz satisfies every Solo V1 precondition (Migration 11 + 12) for
+ * assignment creation: authoritative cloud UUID, status = 'ready', solo-enabled gameMode
+ * ('quick-quiz' or 'true-false'), >= 1 question, and game-mode-compatible question types.
  */
 export function evaluateQuizAssignmentEligibility(quiz: Quiz): QuizAssignmentEligibility {
   if (quiz.persistenceSource === 'local' || !isUuid(quiz.id)) {
@@ -76,11 +79,11 @@ export function evaluateQuizAssignmentEligibility(quiz: Quiz): QuizAssignmentEli
     };
   }
 
-  if (quiz.gameMode !== 'quick-quiz') {
+  if (!isGameModeSoloAssignmentEnabled(quiz.gameMode)) {
     return {
       eligible: false,
       code: 'unsupported_game_mode',
-      reason: 'Solo assignments support Quick Quiz only in V1.',
+      reason: 'Solo assignments support Quick Quiz and True or False only in V1.',
     };
   }
 
@@ -92,14 +95,18 @@ export function evaluateQuizAssignmentEligibility(quiz: Quiz): QuizAssignmentEli
     };
   }
 
-  const hasUnsupportedQuestion = quiz.questions.some(
-    (q) => !SUPPORTED_SOLO_QUESTION_TYPES.has(q.type),
+  const questionTypeCheck = validateQuestionTypesForGameMode(
+    quiz.gameMode,
+    quiz.questions.map((q) => q.type),
   );
-  if (hasUnsupportedQuestion) {
+  if (!questionTypeCheck.valid) {
     return {
       eligible: false,
       code: 'unsupported_question_type',
-      reason: 'Solo assignments support Multiple Choice and True/False questions only.',
+      reason:
+        quiz.gameMode === 'true-false'
+          ? 'True or False assignments support True/False questions only.'
+          : 'Solo assignments support Multiple Choice and True/False questions only.',
     };
   }
 
@@ -196,12 +203,14 @@ export function validateAssignmentForm(
     return { valid: false, errors, summaryErrors };
   }
 
+  const supportsShuffleOptions = getGameCapability(selectedQuiz.gameMode).supportsShuffleOptions;
+
   const settings: AssignmentSettingsJson = {
     enforceQuestionTimer: Boolean(form.enforceQuestionTimer),
     enableSpeedBonus: Boolean(form.enforceQuestionTimer && form.enableSpeedBonus),
     enableStreakBonus: Boolean(form.enableStreakBonus),
     shuffleQuestions: Boolean(form.shuffleQuestions),
-    shuffleOptions: Boolean(form.shuffleOptions),
+    shuffleOptions: Boolean(supportsShuffleOptions && form.shuffleOptions),
   };
 
   return {

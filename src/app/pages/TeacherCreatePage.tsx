@@ -27,7 +27,11 @@ import type {
   Quiz,
   QuizStatus,
 } from '../../features/quizzes/types';
-import { evaluateGameTemplateCompatibility, getGameById } from '../../games';
+import {
+  evaluateGameTemplateCompatibility,
+  getGameById,
+  isGameModeSoloAssignmentEnabled,
+} from '../../games';
 import { quizDraftInputSchema } from '../../schemas/quiz';
 import { teacherQuizSyncService, type SaveTeacherQuizResult } from '../../services/quizzes';
 import { formatShortDateTime } from '../../utils/format';
@@ -46,6 +50,7 @@ interface FormDraftState {
 function buildInitialDraft(templateParam: string | null): FormDraftState {
   const matchedGame = templateParam ? getGameById(templateParam as GameMode) : undefined;
   const gameMode: GameMode = matchedGame?.id ?? 'quick-quiz';
+  const initialQuestionType = gameMode === 'true-false' ? 'true_false' : 'multiple_choice';
 
   return {
     title: '',
@@ -55,7 +60,7 @@ function buildInitialDraft(templateParam: string | null): FormDraftState {
     gameMode,
     competitionMode: 'individual',
     status: 'draft',
-    questions: [createBlankQuestion('draft', 0, 'multiple_choice')],
+    questions: [createBlankQuestion('draft', 0, initialQuestionType)],
   };
 }
 
@@ -113,6 +118,7 @@ function TeacherQuizEditor({
   const isLoadingQuiz = Boolean(quizIdParam) && loadedQuizParam !== quizIdParam;
   const [isSaving, setIsSaving] = useState(false);
   const [missingQuizError, setMissingQuizError] = useState<string | null>(null);
+  const [quarantinedBlocked, setQuarantinedBlocked] = useState(false);
   const [loadWarning, setLoadWarning] = useState<string | null>(null);
   const [draft, setDraft] = useState<FormDraftState>(() => buildInitialDraft(templateParam));
   const [showTemplatePicker, setShowTemplatePicker] = useState(false);
@@ -141,6 +147,7 @@ function TeacherQuizEditor({
         setPersistenceSource(result.source === 'cloud' ? 'cloud' : 'local');
         setDraft(quizToDraftState(result.quiz));
         setMissingQuizError(null);
+        setQuarantinedBlocked(false);
         setLoadWarning(
           result.warningMessage
             ? result.requiredDashboardAction
@@ -153,6 +160,7 @@ function TeacherQuizEditor({
         }
       } else {
         setEditingQuizId(null);
+        setQuarantinedBlocked(Boolean(result.quarantinedBlocked));
         setMissingQuizError(
           result.warningMessage ??
             `No saved quiz was found with ID "${quizIdParam}" in Supabase or local browser storage.`,
@@ -336,13 +344,20 @@ function TeacherQuizEditor({
 
   if (missingQuizError) {
     return (
-      <Card accent="coral" className="mx-auto max-w-xl space-y-4">
-        <Badge tone="coral">Quiz Not Found</Badge>
-        <h1 className="text-2xl font-bold text-[#1e1b4b]">Unable to Open Saved Quiz</h1>
+      <Card accent={quarantinedBlocked ? 'yellow' : 'coral'} className="mx-auto max-w-xl space-y-4">
+        <Badge tone={quarantinedBlocked ? 'yellow' : 'coral'}>
+          {quarantinedBlocked ? 'Quarantined Draft' : 'Quiz Not Found'}
+        </Badge>
+        <h1 className="text-2xl font-bold text-[#1e1b4b]">
+          {quarantinedBlocked ? 'Ownership Confirmation Required' : 'Unable to Open Saved Quiz'}
+        </h1>
         <p className="text-sm text-[#4b5563]">{missingQuizError}</p>
         <div className="flex flex-wrap gap-3">
-          <Link to="/teacher/quizzes" className={getButtonClasses('purple', 'md')}>
-            Back to Quiz Library
+          <Link
+            to={quarantinedBlocked ? '/teacher/quizzes#quarantine-recovery' : '/teacher/quizzes'}
+            className={getButtonClasses('purple', 'md')}
+          >
+            {quarantinedBlocked ? 'Go to Quarantine Recovery' : 'Back to Quiz Library'}
           </Link>
           <Link to="/teacher/create" className={getButtonClasses('outline', 'md')}>
             Start New Quiz
@@ -421,7 +436,7 @@ function TeacherQuizEditor({
               persistenceSource === 'cloud' &&
               editingQuizId &&
               draft.status === 'ready' &&
-              draft.gameMode === 'quick-quiz' ? (
+              isGameModeSoloAssignmentEnabled(draft.gameMode) ? (
                 <Link
                   to={`/teacher/assignments/new?quizId=${encodeURIComponent(editingQuizId)}`}
                   className={getButtonClasses('purple', 'sm')}
@@ -594,7 +609,20 @@ function TeacherQuizEditor({
               <GameCatalogGrid
                 selectedGameMode={draft.gameMode}
                 onSelectTemplate={(gameMode) => {
-                  setDraft((prev) => ({ ...prev, gameMode }));
+                  setDraft((prev) => {
+                    const isUntouchedBlankMc =
+                      prev.questions.length === 1 &&
+                      prev.questions[0].type === 'multiple_choice' &&
+                      prev.questions[0].prompt.trim() === '' &&
+                      prev.questions[0].options.every((opt) => opt.label.trim() === '');
+
+                    const nextQuestions =
+                      gameMode === 'true-false' && isUntouchedBlankMc
+                        ? [createBlankQuestion(editingQuizId ?? 'draft', 0, 'true_false')]
+                        : prev.questions;
+
+                    return { ...prev, gameMode, questions: nextQuestions };
+                  });
                   setShowTemplatePicker(false);
                 }}
               />
@@ -610,13 +638,24 @@ function TeacherQuizEditor({
               2. Questions ({draft.questions.length})
             </h2>
             <p className="text-xs text-[#4b5563]">
-              V1 editor supports <strong>Multiple Choice</strong> and <strong>True / False</strong>{' '}
-              questions. Sequence, matching, and ordering mechanics are planned for future sprints.
+              {draft.gameMode === 'true-false'
+                ? 'True or False template requires True / False statements only.'
+                : 'V1 editor supports Multiple Choice and True / False questions. Sequence, matching, and ordering mechanics are planned for future sprints.'}
             </p>
           </div>
 
           <div className="flex flex-wrap gap-2">
-            <Button variant="purple" size="sm" onClick={() => handleAddQuestion('multiple_choice')}>
+            <Button
+              variant="purple"
+              size="sm"
+              disabled={draft.gameMode === 'true-false'}
+              title={
+                draft.gameMode === 'true-false'
+                  ? 'True or False assignments support True / False statements only'
+                  : undefined
+              }
+              onClick={() => handleAddQuestion('multiple_choice')}
+            >
               <PlusCircle className="h-4 w-4" />
               Add Multiple Choice
             </Button>

@@ -38,6 +38,7 @@ export interface TeacherQuizLibraryState {
   authUserId?: string;
   legacyTeacherId?: string;
   quizzes: Quiz[];
+  quarantinedDrafts?: Quiz[];
   cloudQuizzesCount: number;
   localOnlyQuizzesCount: number;
   localDiagnostics: QuizListDiagnostics;
@@ -47,11 +48,19 @@ export interface TeacherQuizLibraryState {
   requiredDashboardAction?: string;
 }
 
+export interface QuarantinedImportResult {
+  libraryState: TeacherQuizLibraryState;
+  importSummary: ImportLocalQuizzesRpcResponse;
+  cleanedLocalIds: string[];
+  unverifiedCloudIds: string[];
+}
+
 export interface LoadedTeacherQuizResult {
   quiz: Quiz | null;
   source: 'cloud' | 'local_only' | 'missing';
   syncState: CloudSyncState;
   resolvedCloudId?: string;
+  quarantinedBlocked?: boolean;
   warningMessage?: string;
   requiredDashboardAction?: string;
 }
@@ -151,6 +160,18 @@ function markAsLocal(quizzes: Quiz[]): Quiz[] {
   }));
 }
 
+function isDraftVerifiedOwnedByUser(draft: Quiz, authUserId: string): boolean {
+  return (
+    Boolean(draft.ownerAuthId) &&
+    draft.ownerAuthId === authUserId &&
+    draft.ownershipStatus !== 'unverified_local_recovery'
+  );
+}
+
+function isDraftForeignOwned(draft: Quiz, authUserId: string): boolean {
+  return Boolean(draft.ownerAuthId) && draft.ownerAuthId !== authUserId;
+}
+
 export interface TeacherQuizSyncServiceOptions {
   localRepo?: QuizRepository;
   cloudRepo?: SupabaseQuizRepository;
@@ -182,25 +203,135 @@ export class TeacherQuizSyncService {
       });
   }
 
+  private async resolveActorUserIdForGuard(): Promise<{
+    userId?: string;
+    cloudActive: boolean;
+    errorCategory?: CloudQuizErrorCategory;
+  }> {
+    try {
+      const { userId } = await this.cloudRepo.ensureAuthenticatedTeacher();
+      return { userId, cloudActive: true };
+    } catch (error) {
+      const syncError =
+        error instanceof CloudQuizSyncError
+          ? error
+          : new CloudQuizSyncError(
+              'network_error',
+              error instanceof Error ? error.message : 'Unable to resolve active teacher.',
+            );
+      return {
+        userId: syncError.verifiedAuthUserId,
+        cloudActive: false,
+        errorCategory: syncError.category,
+      };
+    }
+  }
+
+  private cleanupVerifiedLocalDrafts(options: {
+    userId: string;
+    candidateDrafts: Quiz[];
+    cloudQuizzes: Quiz[];
+    mappings: Record<string, string>;
+    failedDraftIds?: Set<string>;
+    confirmedDraftIds?: Set<string>;
+  }): { cleanedLocalIds: string[]; unverifiedCloudIds: string[] } {
+    const cleanedLocalIds: string[] = [];
+    const unverifiedCloudIds: string[] = [];
+
+    if (!isUuid(options.userId)) {
+      return { cleanedLocalIds, unverifiedCloudIds };
+    }
+
+    for (const draft of options.candidateDrafts) {
+      // Gate 4: must carry verified auth ownership or explicit user confirmation.
+      const hasOwnershipOrConfirmation =
+        isDraftVerifiedOwnedByUser(draft, options.userId) ||
+        Boolean(options.confirmedDraftIds?.has(draft.id));
+      if (!hasOwnershipOrConfirmation) {
+        continue;
+      }
+
+      // Gate 2: import must not have failed and must yield a valid cloud UUID mapping.
+      if (options.failedDraftIds?.has(draft.id)) {
+        continue;
+      }
+      const mappedCloudId = options.mappings[draft.id];
+      if (!mappedCloudId || !isUuid(mappedCloudId)) {
+        continue;
+      }
+
+      // Gate 3: re-queried RLS cloud list must confirm existence & matching owner.
+      const verifiedCloudRow = options.cloudQuizzes.find(
+        (cloudQuiz) =>
+          cloudQuiz.id === mappedCloudId &&
+          (cloudQuiz.ownerAuthId === options.userId || cloudQuiz.teacherId === options.userId),
+      );
+      if (!verifiedCloudRow) {
+        unverifiedCloudIds.push(mappedCloudId);
+        continue;
+      }
+
+      const deleted = this.localRepo.deleteQuiz(draft.id, {
+        actorAuthId: options.userId,
+        requireVerifiedOwnership: true,
+        allowConfirmedUnverified: Boolean(options.confirmedDraftIds?.has(draft.id)),
+      });
+      if (deleted) {
+        cleanedLocalIds.push(draft.id);
+      }
+    }
+
+    return { cleanedLocalIds, unverifiedCloudIds };
+  }
+
   async loadQuizzes(): Promise<TeacherQuizLibraryState> {
     const localDiagnostics = this.localRepo.inspectQuizzes();
-    const localQuizzes = markAsLocal(localDiagnostics.quizzes);
+    const allLocalQuizzes = markAsLocal(localDiagnostics.quizzes);
     const legacyTeacher = peekGuestTeacherProfile(this.storageOverride);
 
     try {
       const { userId } = await this.cloudRepo.ensureAuthenticatedTeacher();
       const existingMappings = this.cloudRepo.getCachedMappingMap(userId);
-      const unmappedLocalDrafts = localQuizzes.filter((draft) => !existingMappings[draft.id]);
+
+      // Zero-trust rule: NEVER auto-import legacy or foreign drafts lacking verified auth ownership.
+      const ownedVerifiedDrafts = allLocalQuizzes.filter((draft) =>
+        isDraftVerifiedOwnedByUser(draft, userId),
+      );
+      const quarantinedDrafts = allLocalQuizzes.filter(
+        (draft) =>
+          !isDraftVerifiedOwnedByUser(draft, userId) && !isDraftForeignOwned(draft, userId),
+      );
+      const unmappedOwnedDrafts = ownedVerifiedDrafts.filter(
+        (draft) => !existingMappings[draft.id],
+      );
 
       let importSummary: ImportLocalQuizzesRpcResponse | undefined;
-      if (unmappedLocalDrafts.length > 0) {
-        importSummary = await this.cloudRepo.importLocalQuizzes(unmappedLocalDrafts);
+      if (unmappedOwnedDrafts.length > 0) {
+        importSummary = await this.cloudRepo.importLocalQuizzes(unmappedOwnedDrafts, {
+          eligibleDraftIds: new Set(unmappedOwnedDrafts.map((draft) => draft.id)),
+        });
       }
 
       const cloudQuizzes = await this.cloudRepo.listQuizzes();
       const latestMappings = this.cloudRepo.getCachedMappingMap(userId);
-      const remainingLocalOnly = localQuizzes.filter((draft) => !latestMappings[draft.id]);
-      const combined = [...remainingLocalOnly, ...cloudQuizzes];
+      const failedDraftIds = new Set<string>(
+        (importSummary?.failures ?? [])
+          .map((failure) => failure.legacyLocalId)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0),
+      );
+
+      this.cleanupVerifiedLocalDrafts({
+        userId,
+        candidateDrafts: ownedVerifiedDrafts,
+        cloudQuizzes,
+        mappings: latestMappings,
+        failedDraftIds,
+      });
+
+      const remainingOwnedLocalDrafts = markAsLocal(this.localRepo.listQuizzes()).filter(
+        (draft) => isDraftVerifiedOwnedByUser(draft, userId) && !latestMappings[draft.id],
+      );
+      const combined = [...remainingOwnedLocalDrafts, ...cloudQuizzes];
 
       if (importSummary && importSummary.failedCount > 0) {
         return {
@@ -209,8 +340,9 @@ export class TeacherQuizSyncService {
           authUserId: userId,
           legacyTeacherId: legacyTeacher?.teacherId,
           quizzes: combined,
+          quarantinedDrafts,
           cloudQuizzesCount: cloudQuizzes.length,
-          localOnlyQuizzesCount: remainingLocalOnly.length,
+          localOnlyQuizzesCount: remainingOwnedLocalDrafts.length,
           localDiagnostics,
           importSummary,
           statusTitle: 'Cloud Sync Active With Partial Import Notice',
@@ -218,19 +350,20 @@ export class TeacherQuizSyncService {
         };
       }
 
-      if (remainingLocalOnly.length > 0) {
+      if (remainingOwnedLocalDrafts.length > 0) {
         return {
           syncState: 'partial_import',
           isCloudActive: true,
           authUserId: userId,
           legacyTeacherId: legacyTeacher?.teacherId,
           quizzes: combined,
+          quarantinedDrafts,
           cloudQuizzesCount: cloudQuizzes.length,
-          localOnlyQuizzesCount: remainingLocalOnly.length,
+          localOnlyQuizzesCount: remainingOwnedLocalDrafts.length,
           localDiagnostics,
           importSummary,
           statusTitle: 'Cloud Sync Active (Unsynced Local Drafts Present)',
-          statusMessage: `${remainingLocalOnly.length} local draft(s) could not be imported yet and remain safely in browser storage alongside ${cloudQuizzes.length} cloud quiz(zes).`,
+          statusMessage: `${remainingOwnedLocalDrafts.length} local draft(s) could not be imported yet and remain safely in browser storage alongside ${cloudQuizzes.length} cloud quiz(zes).`,
         };
       }
 
@@ -240,6 +373,7 @@ export class TeacherQuizSyncService {
         authUserId: userId,
         legacyTeacherId: legacyTeacher?.teacherId,
         quizzes: cloudQuizzes,
+        quarantinedDrafts,
         cloudQuizzesCount: cloudQuizzes.length,
         localOnlyQuizzesCount: 0,
         localDiagnostics,
@@ -247,8 +381,10 @@ export class TeacherQuizSyncService {
         statusTitle: 'Supabase Cloud Sync Active',
         statusMessage:
           importSummary && importSummary.importedCount > 0
-            ? `Imported ${importSummary.importedCount} local draft(s) and loaded ${cloudQuizzes.length} authoritative cloud quiz(zes).`
-            : `Connected as authenticated teacher (${cloudQuizzes.length} cloud quiz${cloudQuizzes.length === 1 ? '' : 'zes'}).`,
+            ? `Imported ${importSummary.importedCount} owned local draft(s) and loaded ${cloudQuizzes.length} authoritative cloud quiz(zes).`
+            : quarantinedDrafts.length > 0
+              ? `Connected as authenticated teacher (${cloudQuizzes.length} cloud quiz${cloudQuizzes.length === 1 ? '' : 'zes'}). ${quarantinedDrafts.length} unverified local draft(s) are waiting in Quarantine for your explicit confirmation.`
+              : `Connected as authenticated teacher (${cloudQuizzes.length} cloud quiz${cloudQuizzes.length === 1 ? '' : 'zes'}).`,
       };
     } catch (error) {
       const syncError =
@@ -259,20 +395,92 @@ export class TeacherQuizSyncService {
               error instanceof Error ? error.message : 'Cloud quiz sync failed.',
             );
       const notice = formatFallbackNotice(syncError);
+      const fallbackUserId = syncError.verifiedAuthUserId;
+      const visibleFallbackQuizzes = allLocalQuizzes.filter((draft) => {
+        if (!draft.ownerAuthId) return true;
+        return Boolean(fallbackUserId) && draft.ownerAuthId === fallbackUserId;
+      });
 
       return {
         syncState: mapErrorCategoryToSyncState(syncError.category),
         isCloudActive: false,
+        authUserId: fallbackUserId,
         legacyTeacherId: legacyTeacher?.teacherId,
-        quizzes: localQuizzes,
+        quizzes: visibleFallbackQuizzes,
+        quarantinedDrafts: [],
         cloudQuizzesCount: 0,
-        localOnlyQuizzesCount: localQuizzes.length,
+        localOnlyQuizzesCount: visibleFallbackQuizzes.length,
         localDiagnostics,
         statusTitle: notice.title,
         statusMessage: notice.message,
         requiredDashboardAction: notice.requiredDashboardAction,
       };
     }
+  }
+
+  async importQuarantinedDraftsWithConfirmation(options: {
+    draftIds: string[];
+    confirmedByUser: boolean;
+    targetAuthUserId: string;
+  }): Promise<QuarantinedImportResult> {
+    if (!options.confirmedByUser) {
+      throw new Error(
+        'Explicit user confirmation is required before importing quarantined local drafts.',
+      );
+    }
+
+    const requestedIds = new Set(
+      options.draftIds.map((id) => id.trim()).filter((id) => id.length > 0),
+    );
+    if (requestedIds.size === 0) {
+      throw new Error('Select at least one quarantined local draft to import.');
+    }
+
+    const { userId } = await this.cloudRepo.ensureAuthenticatedTeacher();
+    if (userId !== options.targetAuthUserId) {
+      throw new CloudQuizSyncError(
+        'identity_mismatch',
+        'Active teacher session changed before quarantine import was confirmed. Reload library and verify identity.',
+      );
+    }
+
+    const selectedDrafts = markAsLocal(this.localRepo.listQuizzes()).filter(
+      (draft) => requestedIds.has(draft.id) && !isDraftForeignOwned(draft, userId),
+    );
+
+    if (selectedDrafts.length === 0) {
+      throw new Error('No eligible quarantined local drafts matched your selection.');
+    }
+
+    const confirmedIds = new Set(selectedDrafts.map((draft) => draft.id));
+    const importSummary = await this.cloudRepo.importLocalQuizzes(selectedDrafts, {
+      eligibleDraftIds: confirmedIds,
+    });
+
+    const cloudQuizzes = await this.cloudRepo.listQuizzes();
+    const latestMappings = this.cloudRepo.getCachedMappingMap(userId);
+    const failedDraftIds = new Set<string>(
+      (importSummary.failures ?? [])
+        .map((failure) => failure.legacyLocalId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
+
+    const { cleanedLocalIds, unverifiedCloudIds } = this.cleanupVerifiedLocalDrafts({
+      userId,
+      candidateDrafts: selectedDrafts,
+      cloudQuizzes,
+      mappings: latestMappings,
+      failedDraftIds,
+      confirmedDraftIds: confirmedIds,
+    });
+
+    const libraryState = await this.loadQuizzes();
+    return {
+      libraryState,
+      importSummary,
+      cleanedLocalIds,
+      unverifiedCloudIds,
+    };
   }
 
   async loadQuizForEditor(idOrLegacyId: string): Promise<LoadedTeacherQuizResult> {
@@ -289,6 +497,24 @@ export class TeacherQuizSyncService {
 
       const localFallback = this.localRepo.getQuiz(idOrLegacyId);
       if (localFallback) {
+        const { userId } = await this.cloudRepo.ensureAuthenticatedTeacher();
+        if (isDraftForeignOwned(localFallback, userId)) {
+          return {
+            quiz: null,
+            source: 'missing',
+            syncState: 'cloud_synced',
+          };
+        }
+        if (!isDraftVerifiedOwnedByUser(localFallback, userId)) {
+          return {
+            quiz: null,
+            source: 'missing',
+            syncState: 'cloud_synced',
+            quarantinedBlocked: true,
+            warningMessage:
+              'This browser-local draft is held in Quarantine with unverified ownership. Confirm ownership in Quiz Library before opening or importing it.',
+          };
+        }
         return {
           quiz: { ...localFallback, persistenceSource: 'local' },
           source: 'local_only',
@@ -317,13 +543,30 @@ export class TeacherQuizSyncService {
       const localQuiz = this.localRepo.getQuiz(idOrLegacyId);
 
       if (localQuiz) {
-        return {
-          quiz: { ...localQuiz, persistenceSource: 'local' },
-          source: 'local_only',
-          syncState,
-          warningMessage: notice.message,
-          requiredDashboardAction: notice.requiredDashboardAction,
-        };
+        if (
+          syncError.verifiedAuthUserId &&
+          isDraftVerifiedOwnedByUser(localQuiz, syncError.verifiedAuthUserId)
+        ) {
+          return {
+            quiz: { ...localQuiz, persistenceSource: 'local' },
+            source: 'local_only',
+            syncState,
+            warningMessage: notice.message,
+            requiredDashboardAction: notice.requiredDashboardAction,
+          };
+        }
+
+        if (!localQuiz.ownerAuthId || localQuiz.ownershipStatus === 'unverified_local_recovery') {
+          return {
+            quiz: null,
+            source: 'missing',
+            syncState,
+            quarantinedBlocked: true,
+            warningMessage:
+              'This unverified local draft is held in Quarantine and cannot be opened in the editor until ownership is confirmed via Quarantine Recovery.',
+            requiredDashboardAction: notice.requiredDashboardAction,
+          };
+        }
       }
 
       return {
@@ -354,10 +597,36 @@ export class TeacherQuizSyncService {
         if (mappedCloudId) {
           savedCloudQuiz = await this.cloudRepo.updateQuiz(mappedCloudId, options.input);
         } else {
-          // Existing unmapped local draft: update local draft first, then import idempotently
-          // so legacyLocalId -> server UUID mapping is preserved without creating duplicates.
-          const updatedLocal = this.localRepo.getQuiz(editingId)
-            ? this.localRepo.updateQuiz(editingId, options.input)
+          // Existing unmapped local draft: verify ownership, update local draft first, then
+          // import idempotently so legacyLocalId -> server UUID mapping stays intact.
+          const { userId } = await this.cloudRepo.ensureAuthenticatedTeacher();
+          const existingLocal = this.localRepo.getQuiz(editingId);
+          if (existingLocal && isDraftForeignOwned(existingLocal, userId)) {
+            throw new CloudQuizSyncError(
+              'authorization_error',
+              'This local draft belongs to another teacher session and cannot be imported or overwritten.',
+              { verifiedAuthUserId: userId },
+            );
+          }
+          if (existingLocal && !isDraftVerifiedOwnedByUser(existingLocal, userId)) {
+            throw new CloudQuizSyncError(
+              'authorization_error',
+              'Quarantined local draft cannot be saved or promoted directly. Confirm ownership via Quarantine Recovery first.',
+              { verifiedAuthUserId: userId },
+            );
+          }
+
+          const updatedLocal = existingLocal
+            ? this.localRepo.updateQuiz(
+                editingId,
+                {
+                  ...options.input,
+                  ownerAuthId: userId,
+                  ownershipStatus: 'verified_auth_user',
+                  createdInSessionId: userId,
+                },
+                { actorAuthId: userId, requireVerifiedOwnership: true },
+              )
             : null;
           if (updatedLocal) {
             const importResult = await this.cloudRepo.importLocalQuizzes([updatedLocal]);
@@ -368,6 +637,7 @@ export class TeacherQuizSyncService {
                 'Failed to synchronize local quiz draft to Supabase.';
               throw new CloudQuizSyncError('validation_error', reason, {
                 sqlstate: importResult.failures[0]?.sqlstate,
+                verifiedAuthUserId: userId,
               });
             }
             const loaded = await this.cloudRepo.getQuiz(mapping.quizId);
@@ -375,8 +645,17 @@ export class TeacherQuizSyncService {
               throw new CloudQuizSyncError(
                 'not_found',
                 'Imported cloud quiz could not be reloaded after mapping.',
+                { verifiedAuthUserId: userId },
               );
             }
+            const cloudQuizzes = await this.cloudRepo.listQuizzes();
+            this.cleanupVerifiedLocalDrafts({
+              userId,
+              candidateDrafts: [updatedLocal],
+              cloudQuizzes,
+              mappings: this.cloudRepo.getCachedMappingMap(userId),
+              confirmedDraftIds: new Set([updatedLocal.id]),
+            });
             savedCloudQuiz = loaded;
           } else {
             savedCloudQuiz = await this.cloudRepo.createQuiz(options.input as CreateQuizInput);
@@ -396,12 +675,56 @@ export class TeacherQuizSyncService {
         throw error;
       }
 
-      const localSaved =
-        editingId && !isUuid(editingId) && this.localRepo.getQuiz(editingId)
-          ? this.localRepo.updateQuiz(editingId, options.input)
-          : editingId && isUuid(editingId)
-            ? null
-            : this.localRepo.createQuiz(options.input as CreateQuizInput);
+      const verifiedAuthUserId = error.verifiedAuthUserId;
+      const existingLocal =
+        editingId && !isUuid(editingId) ? this.localRepo.getQuiz(editingId) : null;
+
+      if (
+        existingLocal &&
+        existingLocal.ownerAuthId &&
+        (!verifiedAuthUserId || isDraftForeignOwned(existingLocal, verifiedAuthUserId))
+      ) {
+        throw new CloudQuizSyncError(
+          'authorization_error',
+          'This local draft belongs to another teacher session and cannot be overwritten.',
+          { verifiedAuthUserId },
+        );
+      }
+
+      if (
+        existingLocal &&
+        (!verifiedAuthUserId || !isDraftVerifiedOwnedByUser(existingLocal, verifiedAuthUserId))
+      ) {
+        throw new CloudQuizSyncError(
+          'authorization_error',
+          'Quarantined local draft cannot be saved or promoted directly without explicit Quarantine confirmation.',
+          { verifiedAuthUserId },
+        );
+      }
+
+      const ownershipMetadata = {
+        ownerAuthId: verifiedAuthUserId,
+        ownershipStatus: (verifiedAuthUserId
+          ? 'verified_auth_user'
+          : 'unverified_local_recovery') as Quiz['ownershipStatus'],
+        createdInSessionId: verifiedAuthUserId,
+      };
+
+      const localSaved = existingLocal
+        ? this.localRepo.updateQuiz(
+            editingId!,
+            {
+              ...options.input,
+              ...ownershipMetadata,
+            },
+            { actorAuthId: verifiedAuthUserId, requireVerifiedOwnership: true },
+          )
+        : editingId && isUuid(editingId)
+          ? null
+          : this.localRepo.createQuiz({
+              ...(options.input as CreateQuizInput),
+              ...ownershipMetadata,
+            });
 
       if (!localSaved) {
         throw new CloudQuizSyncError(
@@ -427,6 +750,32 @@ export class TeacherQuizSyncService {
   }
 
   async duplicateQuiz(quiz: Quiz): Promise<SaveTeacherQuizResult> {
+    const isLocalSource = quiz.persistenceSource === 'local' || !isUuid(quiz.id);
+    if (isLocalSource) {
+      const actorCheck = await this.resolveActorUserIdForGuard();
+      const storedLocal = !isUuid(quiz.id) ? this.localRepo.getQuiz(quiz.id) : null;
+      const candidate = storedLocal ?? quiz;
+
+      if (
+        candidate.ownerAuthId &&
+        (!actorCheck.userId || isDraftForeignOwned(candidate, actorCheck.userId))
+      ) {
+        throw new CloudQuizSyncError(
+          'authorization_error',
+          'Not authorized to duplicate a local draft owned by another teacher.',
+          { verifiedAuthUserId: actorCheck.userId },
+        );
+      }
+
+      if (!actorCheck.userId || !isDraftVerifiedOwnedByUser(candidate, actorCheck.userId)) {
+        throw new CloudQuizSyncError(
+          'authorization_error',
+          'Unverified or quarantined local drafts cannot be duplicated until ownership is confirmed.',
+          { verifiedAuthUserId: actorCheck.userId },
+        );
+      }
+    }
+
     try {
       const resolvedCloudId = await this.cloudRepo.resolveCloudQuizId(quiz.id);
       if (resolvedCloudId) {
@@ -474,9 +823,27 @@ export class TeacherQuizSyncService {
         throw error;
       }
 
+      const verifiedAuthUserId = error.verifiedAuthUserId;
+      const ownershipMetadata = {
+        ownerAuthId: verifiedAuthUserId,
+        ownershipStatus: (verifiedAuthUserId
+          ? 'verified_auth_user'
+          : 'unverified_local_recovery') as Quiz['ownershipStatus'],
+        createdInSessionId: verifiedAuthUserId,
+      };
+
       const notice = formatFallbackNotice(error);
       if (!isUuid(quiz.id) && this.localRepo.getQuiz(quiz.id)) {
-        const localCopy = this.localRepo.duplicateQuiz(quiz.id);
+        if (!verifiedAuthUserId) {
+          throw new CloudQuizSyncError(
+            'authorization_error',
+            'Unverified local drafts cannot be duplicated without an active verified teacher session.',
+          );
+        }
+        const localCopy = this.localRepo.duplicateQuiz(quiz.id, {
+          actorAuthId: verifiedAuthUserId,
+          requireVerifiedOwnership: true,
+        });
         return {
           quiz: { ...localCopy, persistenceSource: 'local' },
           persistence: 'local_only',
@@ -490,6 +857,7 @@ export class TeacherQuizSyncService {
       const fallbackTeacherId = getOrCreateGuestTeacherProfile(this.storageOverride).teacherId;
       const localCopy = this.localRepo.createQuiz({
         teacherId: fallbackTeacherId,
+        ...ownershipMetadata,
         title: quiz.title.endsWith('(Copy)')
           ? `${quiz.title} 2`.slice(0, 120)
           : `${quiz.title} (Copy)`.slice(0, 120),
@@ -523,7 +891,30 @@ export class TeacherQuizSyncService {
   }
 
   async deleteQuiz(quiz: Quiz): Promise<DeleteTeacherQuizResult> {
-    if (quiz.persistenceSource === 'local' && !isUuid(quiz.id)) {
+    if (quiz.persistenceSource === 'local' || !isUuid(quiz.id)) {
+      const actorCheck = await this.resolveActorUserIdForGuard();
+      const storedLocal = this.localRepo.getQuiz(quiz.id);
+      const candidate = storedLocal ?? quiz;
+
+      if (
+        candidate.ownerAuthId &&
+        (!actorCheck.userId || isDraftForeignOwned(candidate, actorCheck.userId))
+      ) {
+        throw new CloudQuizSyncError(
+          'authorization_error',
+          'Not authorized to delete a local draft owned by another teacher.',
+          { verifiedAuthUserId: actorCheck.userId },
+        );
+      }
+
+      if (!actorCheck.userId || !isDraftVerifiedOwnedByUser(candidate, actorCheck.userId)) {
+        throw new CloudQuizSyncError(
+          'authorization_error',
+          'Unverified or quarantined local drafts cannot be deleted through normal library deletion.',
+          { verifiedAuthUserId: actorCheck.userId },
+        );
+      }
+
       try {
         const mappedCloudId = await this.cloudRepo.resolveCloudQuizId(quiz.id);
         if (mappedCloudId) {
@@ -535,20 +926,34 @@ export class TeacherQuizSyncService {
         }
       }
 
-      const localDeleted = this.localRepo.deleteQuiz(quiz.id);
+      const localDeleted = this.localRepo.deleteQuiz(quiz.id, {
+        actorAuthId: actorCheck.userId,
+        requireVerifiedOwnership: true,
+      });
       return {
         deleted: localDeleted,
         persistence: 'local_only',
-        syncState: 'local_fallback_unconfigured',
+        syncState: actorCheck.cloudActive
+          ? 'cloud_synced'
+          : actorCheck.errorCategory
+            ? mapErrorCategoryToSyncState(actorCheck.errorCategory)
+            : 'local_fallback_unconfigured',
         statusMessage: localDeleted
           ? `Deleted local draft "${quiz.title}".`
           : 'Local draft was not found.',
       };
     }
 
+    const { userId } = await this.cloudRepo.ensureAuthenticatedTeacher();
     const result = await this.cloudRepo.softDeleteQuiz(quiz.id);
     if (quiz.legacyLocalId) {
-      this.localRepo.deleteQuiz(quiz.legacyLocalId);
+      const legacyDraft = this.localRepo.getQuiz(quiz.legacyLocalId);
+      if (legacyDraft && !isDraftForeignOwned(legacyDraft, userId)) {
+        this.localRepo.deleteQuiz(quiz.legacyLocalId, {
+          actorAuthId: userId,
+          allowConfirmedUnverified: true,
+        });
+      }
     }
 
     return {

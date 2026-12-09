@@ -1043,6 +1043,7 @@ BEGIN
   END IF;
 
   -- Also verify unsupported game_mode rejection in BOTH create_quiz_assignment and start_assignment_attempt
+  -- (Updated from 'true-false' to 'memory-match' so test remains valid after Migration 12 enables true-false)
   PERFORM set_config('request.jwt.claim.sub', v_teacher::text, true);
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_teacher::text, 'role', 'authenticated')::text, true);
   SET LOCAL ROLE authenticated;
@@ -1050,7 +1051,7 @@ BEGIN
     "title": "Unsupported Game Mode Quiz",
     "subject": "CS",
     "gradeLevel": "senior_high",
-    "gameMode": "true-false",
+    "gameMode": "memory-match",
     "competitionMode": "individual",
     "status": "ready",
     "questions": [
@@ -1106,13 +1107,13 @@ BEGIN
     'title', 'Editable Game Mode Quiz',
     'subject', 'CS',
     'gradeLevel', 'senior_high',
-    'gameMode', 'true-false',
+    'gameMode', 'memory-match',
     'competitionMode', 'individual',
     'status', 'ready',
     'questions', jsonb_build_array(
       jsonb_build_object(
         'type', 'true_false',
-        'prompt', 'Updated to true-false mode.',
+        'prompt', 'Updated to unsupported memory-match mode.',
         'points', 500,
         'timeLimitSeconds', 20,
         'options', jsonb_build_array(

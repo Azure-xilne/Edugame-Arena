@@ -1,7 +1,11 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CreateQuizInput, Quiz } from '../../features/quizzes/types';
-import { resetProfileBootstrapCache } from '../supabase/authBootstrap';
+import {
+  bootstrapSupabaseProfile,
+  resetProfileBootstrapCache,
+  signOutAndResetProfileBootstrap,
+} from '../supabase/authBootstrap';
 import type { Database } from '../supabase/types';
 import { LocalStorageQuizRepository } from './localStorageQuizRepository';
 import { TeacherQuizSyncService } from './quizSyncService';
@@ -607,8 +611,16 @@ describe('SupabaseQuizRepository & TeacherQuizSyncService (Sprint 3C.1)', () => 
     const backend = new InMemorySupabaseBackend();
     const storage = createMemoryStorage();
     const localRepo = new LocalStorageQuizRepository(storage);
-    const goodLocal = localRepo.createQuiz(sampleCreateInput('Valid Local Quiz'));
-    const badLocal = localRepo.createQuiz(sampleCreateInput('Bad Local Quiz'));
+    const goodLocal = localRepo.createQuiz({
+      ...sampleCreateInput('Valid Local Quiz'),
+      ownerAuthId: backend.userId,
+      ownershipStatus: 'verified_auth_user',
+    });
+    const badLocal = localRepo.createQuiz({
+      ...sampleCreateInput('Bad Local Quiz'),
+      ownerAuthId: backend.userId,
+      ownershipStatus: 'verified_auth_user',
+    });
     backend.forcedFailLegacyId = badLocal.id;
 
     const service = new TeacherQuizSyncService({
@@ -627,15 +639,20 @@ describe('SupabaseQuizRepository & TeacherQuizSyncService (Sprint 3C.1)', () => 
     const syncedGood = state.quizzes.find((q) => q.title === 'Valid Local Quiz');
     expect(syncedGood?.persistenceSource).toBe('cloud');
     expect(syncedGood?.id).not.toBe(goodLocal.id);
-    // Original localStorage still retains badLocal untouched.
+    // Original localStorage still retains badLocal untouched, while verified-synced goodLocal was cleaned up.
     expect(localRepo.getQuiz(badLocal.id)).not.toBeNull();
+    expect(localRepo.getQuiz(goodLocal.id)).toBeNull();
   });
 
   it('soft-deletes cloud quiz and cleans up local mapping only after server confirmation', async () => {
     const backend = new InMemorySupabaseBackend();
     const storage = createMemoryStorage();
     const localRepo = new LocalStorageQuizRepository(storage);
-    const localQuiz = localRepo.createQuiz(sampleCreateInput('Quiz To Archive'));
+    const localQuiz = localRepo.createQuiz({
+      ...sampleCreateInput('Quiz To Archive'),
+      ownerAuthId: backend.userId,
+      ownershipStatus: 'verified_auth_user',
+    });
 
     const service = new TeacherQuizSyncService({
       localRepo,
@@ -744,5 +761,319 @@ describe('SupabaseQuizRepository & TeacherQuizSyncService (Sprint 3C.1)', () => 
       sqlstate: '22023',
     });
     expect(localRepo.listQuizzes()).toHaveLength(0);
+  });
+
+  it('quarantines legacy drafts without ownership metadata, never auto-imports them, and imports only after explicit confirmation', async () => {
+    const backend = new InMemorySupabaseBackend('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+    const storage = createMemoryStorage();
+    const localRepo = new LocalStorageQuizRepository(storage);
+    const legacyDraft = localRepo.createQuiz(sampleCreateInput('matematika dasar'));
+    const secondLegacy = localRepo.createQuiz(sampleCreateInput('ips dasar'));
+
+    expect(legacyDraft.ownerAuthId).toBeUndefined();
+    expect(legacyDraft.ownershipStatus).toBe('unverified_local_recovery');
+
+    const service = new TeacherQuizSyncService({
+      localRepo,
+      clientOverride: backend.createClient(),
+      storageOverride: storage,
+    });
+
+    const initialLoad = await service.loadQuizzes();
+    expect(initialLoad.isCloudActive).toBe(true);
+    expect(initialLoad.quizzes).toHaveLength(0);
+    expect(initialLoad.quarantinedDrafts).toHaveLength(2);
+    expect(backend.rows.size).toBe(0);
+    expect(localRepo.getQuiz(legacyDraft.id)).not.toBeNull();
+
+    // Unconfirmed or mismatched user confirmation must fail closed.
+    await expect(
+      service.importQuarantinedDraftsWithConfirmation({
+        draftIds: [legacyDraft.id],
+        confirmedByUser: false,
+        targetAuthUserId: backend.userId,
+      }),
+    ).rejects.toThrow('Explicit user confirmation');
+
+    await expect(
+      service.importQuarantinedDraftsWithConfirmation({
+        draftIds: [legacyDraft.id],
+        confirmedByUser: true,
+        targetAuthUserId: '99999999-9999-4999-8999-999999999999',
+      }),
+    ).rejects.toMatchObject({ category: 'identity_mismatch' });
+
+    // Confirm import ONLY for `matematika dasar`.
+    const importResult = await service.importQuarantinedDraftsWithConfirmation({
+      draftIds: [legacyDraft.id],
+      confirmedByUser: true,
+      targetAuthUserId: backend.userId,
+    });
+
+    expect(importResult.importSummary.importedCount).toBe(1);
+    expect(importResult.cleanedLocalIds).toEqual([legacyDraft.id]);
+    expect(importResult.libraryState.quizzes).toHaveLength(1);
+    expect(importResult.libraryState.quizzes[0].title).toBe('matematika dasar');
+    expect(importResult.libraryState.quizzes[0].persistenceSource).toBe('cloud');
+    expect(importResult.libraryState.quarantinedDrafts).toHaveLength(1);
+    expect(importResult.libraryState.quarantinedDrafts?.[0].id).toBe(secondLegacy.id);
+    // Confirmed & verified draft removed from localStorage; unconfirmed draft preserved intact.
+    expect(localRepo.getQuiz(legacyDraft.id)).toBeNull();
+    expect(localRepo.getQuiz(secondLegacy.id)).not.toBeNull();
+  });
+
+  it('4-Gate Cleanup Verification preserves local draft when cloud verification fails or returns missing row', async () => {
+    const backend = new InMemorySupabaseBackend();
+    const storage = createMemoryStorage();
+    const localRepo = new LocalStorageQuizRepository(storage);
+    const ownedDraft = localRepo.createQuiz({
+      ...sampleCreateInput('Unverified Cloud Persist Draft'),
+      ownerAuthId: backend.userId,
+      ownershipStatus: 'verified_auth_user',
+    });
+
+    const client = backend.createClient();
+    const repo = new SupabaseQuizRepository({
+      clientOverride: client,
+      storageOverride: storage,
+    });
+    // Force listQuizzes() verification after import to return [] (unverified persistence).
+    vi.spyOn(repo, 'listQuizzes').mockResolvedValue([]);
+
+    const service = new TeacherQuizSyncService({
+      localRepo,
+      cloudRepo: repo,
+      storageOverride: storage,
+    });
+
+    const state = await service.loadQuizzes();
+    expect(state.cloudQuizzesCount).toBe(0);
+    // Gate 3 failed -> local draft MUST NOT be deleted from localStorage.
+    expect(localRepo.getQuiz(ownedDraft.id)).not.toBeNull();
+  });
+
+  it('tags new fallback drafts with verified ownerAuthId when session active and isolates Teacher A vs Teacher B across sign-out on shared browser', async () => {
+    const teacherAId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const teacherBId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const sharedStorage = createMemoryStorage();
+    const localRepo = new LocalStorageQuizRepository(sharedStorage);
+
+    const backendA = new InMemorySupabaseBackend(teacherAId);
+    const clientA = backendA.createClient();
+    await bootstrapSupabaseProfile({
+      appRoleHint: 'guest_teacher',
+      clientOverride: clientA,
+      storageOverride: sharedStorage,
+    });
+
+    // Simulate network drop during save_quiz while Teacher A has an active verified session.
+    backendA.networkErrorOn.add('save_quiz');
+    const serviceA = new TeacherQuizSyncService({
+      localRepo,
+      clientOverride: clientA,
+      storageOverride: sharedStorage,
+    });
+    const fallbackSaveA = await serviceA.saveQuiz({
+      input: sampleCreateInput('Guru A Offline Draft'),
+    });
+
+    expect(fallbackSaveA.persistence).toBe('local_only');
+    expect(fallbackSaveA.quiz.ownerAuthId).toBe(teacherAId);
+    expect(fallbackSaveA.quiz.ownershipStatus).toBe('verified_auth_user');
+    expect(fallbackSaveA.quiz.createdInSessionId).toBe(teacherAId);
+
+    // Teacher A signs out; Guru A's local draft MUST be preserved on disk for Guru A.
+    await signOutAndResetProfileBootstrap(clientA, sharedStorage);
+    expect(localRepo.getQuiz(fallbackSaveA.quiz.id)).not.toBeNull();
+
+    // Teacher B starts in the exact same shared browser.
+    const backendB = new InMemorySupabaseBackend(teacherBId);
+    const serviceB = new TeacherQuizSyncService({
+      localRepo,
+      clientOverride: backendB.createClient(),
+      storageOverride: sharedStorage,
+    });
+
+    const loadB = await serviceB.loadQuizzes();
+    expect(loadB.isCloudActive).toBe(true);
+    expect(loadB.authUserId).toBe(teacherBId);
+    // Teacher B does NOT see or import Teacher A's draft (neither in quizzes nor in quarantine).
+    expect(loadB.quizzes).toHaveLength(0);
+    expect(loadB.quarantinedDrafts).toHaveLength(0);
+    expect(backendB.rows.size).toBe(0);
+    expect(localRepo.getQuiz(fallbackSaveA.quiz.id)).not.toBeNull();
+
+    // Teacher B creates their own Cloud quiz cleanly.
+    const savedB = await serviceB.saveQuiz({ input: sampleCreateInput('Guru B Cloud Quiz') });
+    expect(savedB.persistence).toBe('cloud');
+    expect(savedB.quiz.ownerAuthId).toBe(teacherBId);
+  });
+
+  it('F-01: blocks direct editor load and save of unverified_local_recovery drafts without Quarantine confirmation, and allows save after valid confirmation', async () => {
+    const teacherId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const backend = new InMemorySupabaseBackend(teacherId);
+    const storage = createMemoryStorage();
+    const localRepo = new LocalStorageQuizRepository(storage);
+
+    const quarantined = localRepo.createQuiz(sampleCreateInput('matematika dasar'));
+    expect(quarantined.ownershipStatus).toBe('unverified_local_recovery');
+
+    const service = new TeacherQuizSyncService({
+      localRepo,
+      clientOverride: backend.createClient(),
+      storageOverride: storage,
+    });
+
+    // 1. Direct editor URL lookup (?quizId=quiz_...) MUST refuse to load unverified draft.
+    const editorLoad = await service.loadQuizForEditor(quarantined.id);
+    expect(editorLoad.quiz).toBeNull();
+    expect(editorLoad.source).toBe('missing');
+    expect(editorLoad.quarantinedBlocked).toBe(true);
+    expect(editorLoad.warningMessage).toContain('Quarantine');
+    expect(backend.rows.size).toBe(0);
+
+    // 2. Direct saveQuiz targeting quarantined ID without confirmation MUST fail closed and leave local draft unchanged.
+    await expect(
+      service.saveQuiz({
+        editingQuizId: quarantined.id,
+        input: sampleCreateInput('Bypass Attempt Title'),
+      }),
+    ).rejects.toMatchObject({ category: 'authorization_error' });
+    expect(backend.rows.size).toBe(0);
+    expect(localRepo.getQuiz(quarantined.id)?.title).toBe('matematika dasar');
+    expect(localRepo.getQuiz(quarantined.id)?.ownershipStatus).toBe('unverified_local_recovery');
+
+    // Also block direct editor load/save even during offline network_error fallback.
+    backend.networkErrorOn.add('save_quiz');
+    await expect(
+      service.saveQuiz({
+        editingQuizId: quarantined.id,
+        input: sampleCreateInput('Offline Bypass Attempt'),
+      }),
+    ).rejects.toMatchObject({ category: 'authorization_error' });
+    expect(localRepo.getQuiz(quarantined.id)?.title).toBe('matematika dasar');
+    backend.networkErrorOn.clear();
+
+    // 3. Explicit confirmation via importQuarantinedDraftsWithConfirmation unlocks authoritative cloud editing & save.
+    const confirmed = await service.importQuarantinedDraftsWithConfirmation({
+      draftIds: [quarantined.id],
+      confirmedByUser: true,
+      targetAuthUserId: teacherId,
+    });
+    expect(confirmed.importSummary.importedCount).toBe(1);
+
+    const afterConfirmLoad = await service.loadQuizForEditor(quarantined.id);
+    expect(afterConfirmLoad.source).toBe('cloud');
+    expect(afterConfirmLoad.quiz).not.toBeNull();
+
+    const afterConfirmSave = await service.saveQuiz({
+      editingQuizId: quarantined.id,
+      input: sampleCreateInput('matematika dasar v2'),
+    });
+    expect(afterConfirmSave.persistence).toBe('cloud');
+    expect(afterConfirmSave.quiz.title).toBe('matematika dasar v2');
+  });
+
+  it('F-02: enforces ownership guards on duplicateQuiz and deleteQuiz for foreign and unverified drafts while preserving active teacher mutators', async () => {
+    const teacherAId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const teacherBId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const sharedStorage = createMemoryStorage();
+    const localRepo = new LocalStorageQuizRepository(sharedStorage);
+
+    const teacherADraft = localRepo.createQuiz({
+      ...sampleCreateInput('Guru A Private Local'),
+      ownerAuthId: teacherAId,
+      ownershipStatus: 'verified_auth_user',
+    });
+    const quarantinedDraft = localRepo.createQuiz(sampleCreateInput('Quarantined Unverified'));
+
+    const backendB = new InMemorySupabaseBackend(teacherBId);
+    const serviceB = new TeacherQuizSyncService({
+      localRepo,
+      clientOverride: backendB.createClient(),
+      storageOverride: sharedStorage,
+    });
+
+    // 1. Teacher B MUST NOT duplicate or delete Teacher A's draft.
+    await expect(
+      serviceB.duplicateQuiz({ ...teacherADraft, persistenceSource: 'local' }),
+    ).rejects.toMatchObject({ category: 'authorization_error' });
+    await expect(
+      serviceB.deleteQuiz({ ...teacherADraft, persistenceSource: 'local' }),
+    ).rejects.toMatchObject({ category: 'authorization_error' });
+
+    // 2. Teacher B MUST NOT duplicate or delete unverified quarantined draft via ordinary mutators.
+    await expect(
+      serviceB.duplicateQuiz({ ...quarantinedDraft, persistenceSource: 'local' }),
+    ).rejects.toMatchObject({ category: 'authorization_error' });
+    await expect(
+      serviceB.deleteQuiz({ ...quarantinedDraft, persistenceSource: 'local' }),
+    ).rejects.toMatchObject({ category: 'authorization_error' });
+
+    // 3. Verify foreign & quarantined drafts remain completely untouched in storage and cloud.
+    expect(backendB.rows.size).toBe(0);
+    expect(localRepo.getQuiz(teacherADraft.id)?.title).toBe('Guru A Private Local');
+    expect(localRepo.getQuiz(quarantinedDraft.id)?.title).toBe('Quarantined Unverified');
+    expect(localRepo.listQuizzes()).toHaveLength(2);
+
+    // 4. Active user (Teacher B) CAN duplicate and delete their own verified local draft normally.
+    backendB.networkErrorOn.add('save_quiz');
+    const teacherBOwnSave = await serviceB.saveQuiz({
+      input: sampleCreateInput('Guru B Verified Offline'),
+    });
+    expect(teacherBOwnSave.persistence).toBe('local_only');
+    expect(teacherBOwnSave.quiz.ownerAuthId).toBe(teacherBId);
+
+    const dupOwn = await serviceB.duplicateQuiz(teacherBOwnSave.quiz);
+    expect(dupOwn.persistence).toBe('local_only');
+    expect(dupOwn.quiz.ownerAuthId).toBe(teacherBId);
+    expect(dupOwn.quiz.title).toBe('Guru B Verified Offline (Copy)');
+
+    const delOwn = await serviceB.deleteQuiz(dupOwn.quiz);
+    expect(delOwn.deleted).toBe(true);
+    expect(localRepo.getQuiz(dupOwn.quiz.id)).toBeNull();
+    // Teacher A's and quarantined drafts are still preserved intact.
+    expect(localRepo.getQuiz(teacherADraft.id)?.title).toBe('Guru A Private Local');
+    expect(localRepo.getQuiz(quarantinedDraft.id)?.title).toBe('Quarantined Unverified');
+  });
+
+  it('F-03: refuses to bind fallback draft ownerAuthId to cached session user when getUser() fails with network_error', async () => {
+    const cachedUid = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const storage = createMemoryStorage();
+    const localRepo = new LocalStorageQuizRepository(storage);
+
+    const unverifiedCacheClient = {
+      auth: {
+        getSession: async () => ({
+          data: { session: { user: { id: cachedUid, is_anonymous: true } } },
+          error: null,
+        }),
+        getUser: async () => ({
+          data: { user: null },
+          error: { message: 'Failed to fetch', code: 'NETWORK_ERROR' },
+        }),
+        signInAnonymously: async () => ({ data: { user: null, session: null }, error: null }),
+        signOut: async () => ({ error: null }),
+      },
+      from: () => {
+        throw new Error('Should not query DB when getUser fails');
+      },
+      rpc: async () => ({ data: null, error: null }),
+    } as unknown as SupabaseClient<Database>;
+
+    const service = new TeacherQuizSyncService({
+      localRepo,
+      clientOverride: unverifiedCacheClient,
+      storageOverride: storage,
+    });
+
+    const offlineSave = await service.saveQuiz({
+      input: sampleCreateInput('Cached Session Unverified Fallback'),
+    });
+
+    expect(offlineSave.persistence).toBe('local_only');
+    expect(offlineSave.syncState).toBe('local_fallback_network_error');
+    expect(offlineSave.quiz.ownerAuthId).toBeUndefined();
+    expect(offlineSave.quiz.ownershipStatus).toBe('unverified_local_recovery');
   });
 });

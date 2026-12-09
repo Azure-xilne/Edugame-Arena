@@ -12,7 +12,7 @@ import {
   quizDraftInputSchema,
   quizStorageEnvelopeSchema,
 } from '../../schemas/quiz';
-import type { QuizRepository } from './types';
+import type { LocalMutationOwnershipOptions, QuizRepository } from './types';
 
 export const QUIZ_STORAGE_KEY = 'edugame_arena_quizzes_v1';
 export const QUIZ_STORAGE_VERSION = 1 as const;
@@ -187,6 +187,33 @@ export class LocalStorageQuizRepository implements QuizRepository {
     return quizzes.find((quiz) => quiz.id === id) ?? null;
   }
 
+  private assertMutationOwnership(target: Quiz, options?: LocalMutationOwnershipOptions): void {
+    if (!options) return;
+
+    const actor = options.actorAuthId?.trim();
+    if (target.ownerAuthId) {
+      if (!actor || target.ownerAuthId !== actor) {
+        throw new Error('Not authorized: local quiz draft is owned by another teacher.');
+      }
+      if (
+        options.requireVerifiedOwnership &&
+        target.ownershipStatus === 'unverified_local_recovery' &&
+        !options.allowConfirmedUnverified
+      ) {
+        throw new Error(
+          'Not authorized: unverified or quarantined local quiz draft cannot be mutated without explicit Quarantine confirmation.',
+        );
+      }
+      return;
+    }
+
+    if (options.requireVerifiedOwnership && !options.allowConfirmedUnverified) {
+      throw new Error(
+        'Not authorized: unverified or quarantined local quiz draft cannot be mutated without explicit Quarantine confirmation.',
+      );
+    }
+  }
+
   createQuiz(input: CreateQuizInput): Quiz {
     const quizId = generateStableId('quiz');
     const nowIso = new Date().toISOString();
@@ -205,10 +232,18 @@ export class LocalStorageQuizRepository implements QuizRepository {
       questions: normalizedQuestions,
     });
 
+    const ownerAuthId = input.ownerAuthId?.trim() || undefined;
+    const ownershipStatus =
+      input.ownershipStatus ?? (ownerAuthId ? 'verified_auth_user' : 'unverified_local_recovery');
+    const createdInSessionId = input.createdInSessionId?.trim() || ownerAuthId || undefined;
+
     const newQuiz: Quiz = persistedQuizSchema.parse({
       ...validatedDraft,
       id: quizId,
       teacherId,
+      ...(ownerAuthId ? { ownerAuthId } : {}),
+      ownershipStatus,
+      ...(createdInSessionId ? { createdInSessionId } : {}),
       createdAt: nowIso,
       updatedAt: nowIso,
     }) as Quiz;
@@ -218,7 +253,7 @@ export class LocalStorageQuizRepository implements QuizRepository {
     return newQuiz;
   }
 
-  updateQuiz(id: string, input: UpdateQuizInput): Quiz {
+  updateQuiz(id: string, input: UpdateQuizInput, options?: LocalMutationOwnershipOptions): Quiz {
     const existing = this.listQuizzes();
     const index = existing.findIndex((quiz) => quiz.id === id);
     if (index === -1) {
@@ -226,6 +261,7 @@ export class LocalStorageQuizRepository implements QuizRepository {
     }
 
     const current = existing[index];
+    this.assertMutationOwnership(current, options);
     const nextQuestions = input.questions
       ? normalizeQuestions(current.id, input.questions)
       : current.questions;
@@ -241,10 +277,17 @@ export class LocalStorageQuizRepository implements QuizRepository {
       questions: nextQuestions,
     });
 
+    const nextOwnerAuthId = input.ownerAuthId?.trim() || current.ownerAuthId;
+    const nextOwnershipStatus = input.ownershipStatus ?? current.ownershipStatus;
+    const nextCreatedInSessionId = input.createdInSessionId?.trim() || current.createdInSessionId;
+
     const updatedQuiz: Quiz = persistedQuizSchema.parse({
       ...validatedDraft,
       id: current.id,
       teacherId: current.teacherId,
+      ...(nextOwnerAuthId ? { ownerAuthId: nextOwnerAuthId } : {}),
+      ...(nextOwnershipStatus ? { ownershipStatus: nextOwnershipStatus } : {}),
+      ...(nextCreatedInSessionId ? { createdInSessionId: nextCreatedInSessionId } : {}),
       createdAt: current.createdAt,
       updatedAt: new Date().toISOString(),
     }) as Quiz;
@@ -255,11 +298,12 @@ export class LocalStorageQuizRepository implements QuizRepository {
     return updatedQuiz;
   }
 
-  duplicateQuiz(id: string): Quiz {
+  duplicateQuiz(id: string, options?: LocalMutationOwnershipOptions): Quiz {
     const source = this.getQuiz(id);
     if (!source) {
       throw new Error(`Cannot duplicate missing quiz "${id}".`);
     }
+    this.assertMutationOwnership(source, options);
 
     const copyQuizId = generateStableId('quiz');
     const nowIso = new Date().toISOString();
@@ -291,12 +335,15 @@ export class LocalStorageQuizRepository implements QuizRepository {
     return duplicated;
   }
 
-  deleteQuiz(id: string): boolean {
+  deleteQuiz(id: string, options?: LocalMutationOwnershipOptions): boolean {
     const existing = this.listQuizzes();
-    const filtered = existing.filter((quiz) => quiz.id !== id);
-    if (filtered.length === existing.length) {
+    const target = existing.find((quiz) => quiz.id === id);
+    if (!target) {
       return false;
     }
+    this.assertMutationOwnership(target, options);
+
+    const filtered = existing.filter((quiz) => quiz.id !== id);
     this.writeQuizzes(filtered);
     return true;
   }

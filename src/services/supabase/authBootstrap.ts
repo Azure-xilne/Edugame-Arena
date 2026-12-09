@@ -1,5 +1,11 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { peekGuestTeacherProfile } from '../../features/auth/guestTeacher';
+import {
+  bindGuestTeacherProfileToUser,
+  isGuestTeacherProfileAvailableForUser,
+  markActiveGuestTeacherSignedOut,
+  markGuestTeacherProfileConflict,
+  peekGuestTeacherProfile,
+} from '../../features/auth/guestTeacher';
 import type { UserRole } from '../../types';
 import { signInAsAnonymousGuest, signOutSupabaseGuest } from './auth';
 import { getSupabaseClient, getSupabaseConfigStatus } from './client';
@@ -26,20 +32,34 @@ export interface ProfileBootstrapOptions {
 export interface ProfileBootstrapResult {
   status: ProfileBootstrapStatus;
   userId?: string;
+  identityVerified?: boolean;
+  diagnosticCachedUserId?: string;
   previousUserId?: string;
   isAnonymous?: boolean;
   appRoleHint: UserRole;
   profile?: ProfileRpcResponse;
   alreadyBootstrapped?: boolean;
+  recoveredFromLegacyConflict?: boolean;
   errorCode?: string;
   message: string;
   requiredDashboardAction?: string;
 }
 
+interface SupabaseLikeError {
+  message?: string;
+  code?: string;
+  details?: string | null;
+  hint?: string | null;
+  constraint?: string | null;
+}
+
+const LEGACY_TEACHER_CONSTRAINT_NAME = 'profiles_legacy_guest_teacher_id_key';
+
 interface ClientBootstrapState {
   epoch: number;
   lastKnownUserId?: string;
   bootstrappedProfile?: ProfileRpcResponse;
+  conflictedLegacyIds: Set<string>;
   inFlight?: Promise<ProfileBootstrapResult>;
 }
 
@@ -72,13 +92,38 @@ function isSessionExpiredMessage(message: string, code?: string): boolean {
   );
 }
 
+function isLegacyTeacherAlreadyClaimedError(error: SupabaseLikeError): boolean {
+  const code = typeof error.code === 'string' ? error.code.trim() : undefined;
+  if (code !== undefined && code !== '23505') {
+    return false;
+  }
+
+  const constraint = typeof error.constraint === 'string' ? error.constraint.toLowerCase() : '';
+  const message = typeof error.message === 'string' ? error.message.toLowerCase() : '';
+  const details = typeof error.details === 'string' ? error.details.toLowerCase() : '';
+
+  if (constraint === LEGACY_TEACHER_CONSTRAINT_NAME) {
+    return true;
+  }
+
+  return (
+    message.includes('legacy_teacher_already_claimed') ||
+    details.includes('legacy_teacher_already_claimed') ||
+    message.includes(LEGACY_TEACHER_CONSTRAINT_NAME) ||
+    details.includes(LEGACY_TEACHER_CONSTRAINT_NAME)
+  );
+}
+
 function getOrCreateClientState(client: SupabaseClient<Database>): ClientBootstrapState {
   const existing = clientStateMap.get(client);
   if (existing && existing.epoch === globalBootstrapEpoch) {
     return existing;
   }
 
-  const fresh: ClientBootstrapState = { epoch: globalBootstrapEpoch };
+  const fresh: ClientBootstrapState = {
+    epoch: globalBootstrapEpoch,
+    conflictedLegacyIds: new Set<string>(),
+  };
   clientStateMap.set(client, fresh);
   return fresh;
 }
@@ -96,12 +141,15 @@ function isProfileRpcResponse(value: unknown): value is ProfileRpcResponse {
 function resolveLegacyGuestTeacherId(
   appRoleHint: UserRole,
   explicitLegacyId: string | null | undefined,
+  userId: string,
+  state: ClientBootstrapState,
   storageOverride?: Storage,
 ): string | null {
   if (explicitLegacyId !== undefined) {
     if (explicitLegacyId === null) return null;
     const trimmed = explicitLegacyId.trim();
-    return LEGACY_TEACHER_ID_REGEX.test(trimmed) ? trimmed : null;
+    if (!LEGACY_TEACHER_ID_REGEX.test(trimmed)) return null;
+    return state.conflictedLegacyIds.has(trimmed) ? null : trimmed;
   }
 
   if (appRoleHint !== 'guest_teacher') {
@@ -111,7 +159,12 @@ function resolveLegacyGuestTeacherId(
   const legacyProfile = peekGuestTeacherProfile(storageOverride);
   if (!legacyProfile) return null;
   const trimmed = legacyProfile.teacherId.trim();
-  return LEGACY_TEACHER_ID_REGEX.test(trimmed) ? trimmed : null;
+  if (!LEGACY_TEACHER_ID_REGEX.test(trimmed)) return null;
+  if (state.conflictedLegacyIds.has(trimmed)) return null;
+  if (!isGuestTeacherProfileAvailableForUser(legacyProfile, userId)) {
+    return null;
+  }
+  return trimmed;
 }
 
 async function verifyActiveSessionUser(
@@ -155,42 +208,66 @@ async function verifyActiveSessionUser(
   }
 
   if (sessionUser) {
-    if (typeof client.auth.getUser === 'function') {
-      try {
-        const { data: userData, error: userError } = await client.auth.getUser();
-        if (userError) {
-          const errorCode =
-            'code' in userError && typeof userError.code === 'string' ? userError.code : undefined;
-          return {
-            ok: false,
-            result: {
-              status: isNetworkFailureMessage(userError.message)
-                ? 'network_error'
-                : 'session_expired',
-              userId: sessionUser.id,
-              appRoleHint,
-              errorCode,
-              message: isNetworkFailureMessage(userError.message)
-                ? userError.message
-                : 'Your Supabase session is expired or invalid. Please refresh or sign in again.',
-            },
-          };
-        }
-        if (userData?.user) {
-          sessionUser = userData.user;
-        }
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : 'Failed to verify authenticated user.';
+    if (typeof client.auth.getUser !== 'function') {
+      return {
+        ok: false,
+        result: {
+          status: 'profile_bootstrap_failed',
+          identityVerified: false,
+          diagnosticCachedUserId: sessionUser.id,
+          appRoleHint,
+          message: 'Supabase auth.getUser() is unavailable to verify the active session.',
+        },
+      };
+    }
+
+    try {
+      const { data: userData, error: userError } = await client.auth.getUser();
+      if (userError) {
+        const errorCode =
+          'code' in userError && typeof userError.code === 'string' ? userError.code : undefined;
         return {
           ok: false,
           result: {
-            status: isNetworkFailureMessage(msg) ? 'network_error' : 'session_expired',
-            userId: sessionUser.id,
+            status: isNetworkFailureMessage(userError.message)
+              ? 'network_error'
+              : 'session_expired',
+            identityVerified: false,
+            diagnosticCachedUserId: sessionUser.id,
             appRoleHint,
-            message: msg,
+            errorCode,
+            message: isNetworkFailureMessage(userError.message)
+              ? userError.message
+              : 'Your Supabase session is expired or invalid. Please refresh or sign in again.',
           },
         };
       }
+      if (!userData?.user) {
+        return {
+          ok: false,
+          result: {
+            status: 'session_expired',
+            identityVerified: false,
+            diagnosticCachedUserId: sessionUser.id,
+            appRoleHint,
+            message:
+              'Your Supabase session is expired or invalid. Please refresh or sign in again.',
+          },
+        };
+      }
+      sessionUser = userData.user;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Failed to verify authenticated user.';
+      return {
+        ok: false,
+        result: {
+          status: isNetworkFailureMessage(msg) ? 'network_error' : 'session_expired',
+          identityVerified: false,
+          diagnosticCachedUserId: sessionUser.id,
+          appRoleHint,
+          message: msg,
+        },
+      };
     }
 
     if (state.lastKnownUserId && sessionUser.id !== state.lastKnownUserId) {
@@ -198,6 +275,7 @@ async function verifyActiveSessionUser(
         ok: false,
         result: {
           status: 'identity_mismatch',
+          identityVerified: true,
           userId: sessionUser.id,
           previousUserId: state.lastKnownUserId,
           appRoleHint,
@@ -288,6 +366,7 @@ async function executeBootstrap(
     return {
       status: 'ready',
       userId,
+      identityVerified: true,
       isAnonymous,
       appRoleHint,
       profile: state.bootstrappedProfile,
@@ -299,17 +378,33 @@ async function executeBootstrap(
   const legacyId = resolveLegacyGuestTeacherId(
     appRoleHint,
     options.legacyGuestTeacherId,
+    userId,
+    state,
     options.storageOverride,
   );
 
-  try {
-    const { data, error } = await client.rpc('upsert_my_profile', {
+  const invokeUpsertProfile = (candidateLegacyId: string | null) =>
+    client.rpc('upsert_my_profile', {
       p_display_name:
         options.displayName ?? (appRoleHint === 'guest_teacher' ? 'Guest Teacher' : 'Guest'),
       p_avatar_emoji: options.avatarEmoji ?? (appRoleHint === 'guest_teacher' ? '🎓' : '🚀'),
       p_last_role_hint: appRoleHint,
-      p_legacy_guest_teacher_id: legacyId,
+      p_legacy_guest_teacher_id: candidateLegacyId,
     });
+
+  try {
+    let { data, error } = await invokeUpsertProfile(legacyId);
+    let recoveredFromLegacyConflict = false;
+
+    if (error && legacyId !== null && isLegacyTeacherAlreadyClaimedError(error)) {
+      state.conflictedLegacyIds.add(legacyId);
+      markGuestTeacherProfileConflict(legacyId, userId, options.storageOverride);
+
+      const retryResponse = await invokeUpsertProfile(null);
+      data = retryResponse.data;
+      error = retryResponse.error;
+      recoveredFromLegacyConflict = !error;
+    }
 
     if (error) {
       const errorCode = 'code' in error && typeof error.code === 'string' ? error.code : undefined;
@@ -318,6 +413,7 @@ async function executeBootstrap(
           ? 'network_error'
           : 'profile_bootstrap_failed',
         userId,
+        identityVerified: true,
         isAnonymous,
         appRoleHint,
         errorCode,
@@ -329,11 +425,18 @@ async function executeBootstrap(
       return {
         status: 'profile_bootstrap_failed',
         userId,
+        identityVerified: true,
         isAnonymous,
         appRoleHint,
         message:
           'Profile bootstrap returned invalid or mismatched user data; cloud operations remain blocked.',
       };
+    }
+
+    const claimedLegacyId =
+      data.legacyGuestTeacherId ?? (recoveredFromLegacyConflict ? null : legacyId);
+    if (claimedLegacyId) {
+      bindGuestTeacherProfileToUser(claimedLegacyId, userId, options.storageOverride);
     }
 
     state.lastKnownUserId = userId;
@@ -342,11 +445,15 @@ async function executeBootstrap(
     return {
       status: 'ready',
       userId,
+      identityVerified: true,
       isAnonymous: data.isAnonymous,
       appRoleHint,
       profile: data,
       alreadyBootstrapped: false,
-      message: 'Supabase session and profile bootstrapped cleanly.',
+      ...(recoveredFromLegacyConflict ? { recoveredFromLegacyConflict: true } : {}),
+      message: recoveredFromLegacyConflict
+        ? 'Supabase session recovered cleanly with an independent teacher cloud profile.'
+        : 'Supabase session and profile bootstrapped cleanly.',
     };
   } catch (error) {
     const msg =
@@ -354,6 +461,7 @@ async function executeBootstrap(
     return {
       status: isNetworkFailureMessage(msg) ? 'network_error' : 'profile_bootstrap_failed',
       userId,
+      identityVerified: true,
       isAnonymous,
       appRoleHint,
       message: msg,
@@ -400,16 +508,50 @@ export async function bootstrapSupabaseProfile(
 }
 
 /**
- * Signs out cleanly and clears cached profile bootstrap identity for the client.
+ * Signs out cleanly and clears cached profile bootstrap identity ONLY after sign-out succeeds.
+ * On failure, active bootstrap state and guest teacher binding are preserved fail-closed.
  */
 export async function signOutAndResetProfileBootstrap(
   clientOverride?: SupabaseClient<Database> | null,
+  storageOverride?: Storage,
 ): Promise<{ ok: boolean; message: string }> {
   const client = clientOverride !== undefined ? clientOverride : getSupabaseClient();
-  if (client) {
-    clientStateMap.delete(client);
+  const state = client ? clientStateMap.get(client) : undefined;
+  const departingUserId = state?.lastKnownUserId ?? state?.bootstrappedProfile?.id ?? null;
+
+  let signOutResult: { ok: boolean; message: string };
+  try {
+    signOutResult = await signOutSupabaseGuest(client);
+  } catch (error) {
+    return {
+      ok: false,
+      message:
+        error instanceof Error
+          ? error.message
+          : 'Unable to sign out cleanly; active teacher session remains unchanged.',
+    };
   }
-  return signOutSupabaseGuest(client);
+
+  if (!signOutResult.ok) {
+    return signOutResult;
+  }
+
+  try {
+    markActiveGuestTeacherSignedOut(departingUserId, storageOverride);
+    if (client) {
+      clientStateMap.delete(client);
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      message:
+        error instanceof Error
+          ? `Signed out of Auth, but local profile reset failed: ${error.message}`
+          : 'Signed out of Auth, but local profile reset failed.',
+    };
+  }
+
+  return signOutResult;
 }
 
 /** Clears cached bootstrap state across clients (intended for tests or explicit session resets). */

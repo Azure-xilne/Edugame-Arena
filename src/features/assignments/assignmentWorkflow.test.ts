@@ -172,6 +172,42 @@ describe('Teacher Assignment Eligibility & Form Validation (Sprint 3C.3)', () =>
       eligible: false,
       code: 'unsupported_question_type',
     });
+
+    const trueFalseQuiz = makeQuiz({
+      gameMode: 'true-false',
+      questions: [
+        {
+          ...makeQuiz().questions[0],
+          type: 'true_false',
+          prompt: 'Water boils at 100C at sea level.',
+          options: [
+            { id: '44444444-4444-4444-8444-444444444441', label: 'True', isCorrect: true },
+            { id: '44444444-4444-4444-8444-444444444442', label: 'False', isCorrect: false },
+          ],
+        },
+      ],
+    });
+    expect(evaluateQuizAssignmentEligibility(trueFalseQuiz)).toEqual({ eligible: true });
+
+    const invalidMixedTrueFalseQuiz = makeQuiz({
+      gameMode: 'true-false',
+    });
+    expect(evaluateQuizAssignmentEligibility(invalidMixedTrueFalseQuiz)).toMatchObject({
+      eligible: false,
+      code: 'unsupported_question_type',
+    });
+
+    const tfForm = {
+      ...createDefaultAssignmentFormState(CLOUD_QUIZ_UUID),
+      shuffleOptions: true,
+    };
+    const tfValidated = validateAssignmentForm(
+      tfForm,
+      trueFalseQuiz,
+      Date.parse('2026-12-04T12:00:00Z'),
+    );
+    expect(tfValidated.valid).toBe(true);
+    expect(tfValidated.payload?.settings?.shuffleOptions).toBe(false);
   });
 
   it('rejects invalid due dates, attempt limits, and reopening archived assignments', () => {
@@ -555,6 +591,52 @@ describe('Teacher Assignment UI Views (Loading, Empty, Error, Success & Archived
     );
     expect(localBlockedHtml).toContain('Local-only quizzes cannot be assigned');
     expect(localBlockedHtml).toContain('Unavailable Quizzes');
+
+    const quarantineHtml = renderWithRouter(
+      createElement(AssignmentCreateView, {
+        isLoading: false,
+        libraryState: {
+          syncState: 'cloud_synced',
+          isCloudActive: true,
+          authUserId: TEACHER_UUID,
+          quizzes: [],
+          quarantinedDrafts: [
+            makeQuiz({
+              id: 'quiz_matematika_dasar',
+              title: 'matematika dasar',
+              persistenceSource: 'local',
+              ownershipStatus: 'unverified_local_recovery',
+            }),
+          ],
+          cloudQuizzesCount: 0,
+          localOnlyQuizzesCount: 0,
+          localDiagnostics: {
+            quizzes: [],
+            recoveredFromCorruption: false,
+            droppedCorruptedEntries: 0,
+          },
+          statusTitle: 'Supabase Cloud Sync Active',
+          statusMessage: '1 unverified local draft waiting in Quarantine.',
+        },
+        form: createDefaultAssignmentFormState(''),
+        fieldErrors: {},
+        summaryErrors: [],
+        submitError: null,
+        isSubmitting: false,
+        createdAssignment: null,
+        copiedCode: false,
+        copyMessage: null,
+        onConfirmImportQuarantined: async () => {},
+        onRetrySync: () => {},
+        onChangeForm: () => {},
+        onSubmit: () => {},
+        onCopyCode: () => {},
+        onCreateAnother: () => {},
+      }),
+    );
+    expect(quarantineHtml).toContain('Quarantined Local Drafts (1)');
+    expect(quarantineHtml).toContain('matematika dasar');
+    expect(quarantineHtml).toContain('Confirm &amp; Import Selected');
 
     const createdResult: CreateQuizAssignmentResult = {
       assignmentId: ASSIGNMENT_UUID,

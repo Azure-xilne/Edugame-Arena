@@ -11,6 +11,8 @@ const verificationModules = import.meta.glob<string>(
     '../../../supabase/tests/concurrent_room_and_team_harness.mjs',
     '../../../supabase/tests/concurrent_solo_assignment_harness.mjs',
     '../../../supabase/tests/assignments_and_solo_play_verification.sql',
+    '../../../supabase/tests/migration12_solo_game_mode_verification.sql',
+    '../../../supabase/rollbacks/20261127211012_solo_game_mode_adapter_foundation_rollback.sql',
   ],
   {
     query: '?raw',
@@ -62,6 +64,7 @@ describe('Sprint 3B.2A SQL migration foundation (static structure checks)', () =
       '20261127211009_room_and_team_rpcs.sql',
       '20261127211010_rls_policies.sql',
       '20261127211011_assignments_and_solo_play.sql',
+      '20261127211012_solo_game_mode_adapter_foundation.sql',
     ]);
   });
 
@@ -337,6 +340,97 @@ describe('Sprint 3B.2A SQL migration foundation (static structure checks)', () =
     ]);
   });
 
+  it('hardens Migration 12 mode validation, payload propagation, grants, and rolled-back verification SQL cleanly', () => {
+    const migration12 =
+      entries.find((e) => e.filename === '20261127211012_solo_game_mode_adapter_foundation.sql')
+        ?.sql ?? '';
+    const migration12NoComments = migration12.replace(/--.*$/gm, '');
+    expect(migration12.length).toBeGreaterThan(0);
+
+    const updatedFunctions = [
+      'private.fn_sanitize_solo_public_object',
+      'private.fn_validate_solo_v1_quiz_mode',
+      'public.create_quiz_assignment',
+      'public.open_quiz_assignment',
+      'public.start_assignment_attempt',
+      'public.advance_solo_question',
+      'public.get_solo_attempt_state',
+    ];
+    for (const fn of updatedFunctions) {
+      expect(migration12).toContain(`CREATE OR REPLACE FUNCTION ${fn}(`);
+      expect(migration12).toContain(`REVOKE ALL ON FUNCTION ${fn}(`);
+    }
+
+    expect(migration12NoComments).toContain("SET search_path = ''");
+    expect(migration12NoComments).toContain('SECURITY DEFINER');
+    expect(migration12NoComments).not.toMatch(/pg_catalog\.COALESCE/i);
+    expect(migration12NoComments).not.toMatch(/SET\s+CONSTRAINTS\s+ALL/i);
+    expect(migration12NoComments).not.toMatch(/::bit\(64\)/i);
+    expect(migration12NoComments).toContain("'true-false'::public.game_mode");
+    expect(migration12NoComments).toContain(
+      "qq.question_type <> 'true_false'::public.question_type",
+    );
+    expect(migration12NoComments).toContain("'gameMode', v_quiz.game_mode");
+    expect(migration12NoComments).toContain("'gameMode', v_session.game_mode");
+    expect(migration12NoComments).toContain("'modeConfig'");
+    expect(migration12NoComments).toContain("'metadata'");
+
+    expect(migration12NoComments).toContain(
+      'GRANT EXECUTE ON FUNCTION public.create_quiz_assignment(uuid, uuid, text, timestamptz, timestamptz, integer, jsonb) TO service_role;',
+    );
+    expect(migration12NoComments).toContain(
+      'GRANT EXECUTE ON FUNCTION public.start_assignment_attempt(uuid, uuid, text, text) TO service_role;',
+    );
+    expect(migration12NoComments).toContain(
+      'GRANT EXECUTE ON FUNCTION public.advance_solo_question(uuid, uuid, integer) TO service_role;',
+    );
+    expect(migration12NoComments).toContain(
+      'GRANT EXECUTE ON FUNCTION public.open_quiz_assignment(text) TO authenticated;',
+    );
+    expect(migration12NoComments).toContain(
+      'GRANT EXECUTE ON FUNCTION public.get_solo_attempt_state(uuid) TO authenticated;',
+    );
+    expect(migration12NoComments).not.toMatch(
+      /GRANT EXECUTE ON FUNCTION private\.fn_validate_solo_v1_quiz_mode/,
+    );
+    expect(migration12NoComments).not.toMatch(
+      /GRANT EXECUTE ON FUNCTION private\.fn_sanitize_solo_public_object/,
+    );
+
+    const migration12VerificationSql =
+      Object.entries(verificationModules).find(([path]) =>
+        path.endsWith('/migration12_solo_game_mode_verification.sql'),
+      )?.[1] ?? '';
+    expect(migration12VerificationSql.length).toBeGreaterThan(0);
+    expect(migration12VerificationSql).toContain('BEGIN;');
+    expect(migration12VerificationSql).toContain('ROLLBACK;');
+    expect(migration12VerificationSql).toContain('Solar System True or False');
+    expect(migration12VerificationSql).toContain('Quick Quiz Regression');
+    expect(migration12VerificationSql).toContain('session_question_keys');
+    expect(migration12VerificationSql).toContain('v_resume_tf_active');
+    expect(migration12VerificationSql).toContain('v_resume_tf_review');
+    expect(migration12VerificationSql).toContain('v_adv_tf_1_retry');
+    expect(migration12VerificationSql).toContain('fn_sanitize_solo_public_object');
+    expect(migration12VerificationSql).not.toMatch(/->'[a-zA-Z0-9_]+'\s+IS\s+(?:NOT\s+)?NULL/);
+
+    const migration12RollbackSql =
+      Object.entries(verificationModules).find(([path]) =>
+        path.endsWith('/20261127211012_solo_game_mode_adapter_foundation_rollback.sql'),
+      )?.[1] ?? '';
+    expect(migration12RollbackSql.length).toBeGreaterThan(0);
+    expect(migration12RollbackSql).toContain('BEGIN;');
+    expect(migration12RollbackSql).toContain('COMMIT;');
+    expect(migration12RollbackSql).toContain(
+      'DROP FUNCTION IF EXISTS private.fn_validate_solo_v1_quiz_mode(public.game_mode, uuid);',
+    );
+    expect(migration12RollbackSql).toContain(
+      'DROP FUNCTION IF EXISTS private.fn_sanitize_solo_public_object(jsonb, integer);',
+    );
+    expect(migration12RollbackSql).not.toMatch(
+      /\b(DELETE\s+FROM|TRUNCATE|DROP\s+TABLE|ALTER\s+TABLE)\b/i,
+    );
+  });
+
   it('enforces critical composite FKs, partial unique room_code, deferrable order constraints, and score checks', () => {
     expect(allSql).toContain('rooms_active_code_uidx');
     expect(allSql).toContain("WHERE status NOT IN ('completed', 'closed')");
@@ -394,7 +488,7 @@ describe('Sprint 3B.2A SQL migration foundation (static structure checks)', () =
     expect(soloSqlTest).toContain(
       'advancing past unanswered timed Q1 must reset current_streak to 0',
     );
-    expect(soloSqlTest).toContain('"gameMode": "true-false"');
+    expect(soloSqlTest).toContain('"gameMode": "memory-match"');
     expect(soloSqlTest).toContain(
       'start_assignment_attempt must reject quiz edited to unsupported game_mode (22023)',
     );

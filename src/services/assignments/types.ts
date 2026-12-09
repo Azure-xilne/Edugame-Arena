@@ -1,4 +1,4 @@
-import type { QuestionType, RoomStatus } from '../../game-engine/contracts';
+import type { GameMode, QuestionType, RoomStatus } from '../../game-engine/contracts';
 import type {
   AssignmentSettingsJson,
   AssignmentStatus,
@@ -52,6 +52,7 @@ export interface CreateQuizAssignmentResult {
   dueAt: string | null;
   maxAttempts: number | null;
   settings: AssignmentSettingsJson;
+  gameMode?: GameMode;
   questionCount: number;
   createdAt: string;
 }
@@ -90,6 +91,8 @@ export interface OpenQuizAssignmentResult {
   isExpired: boolean;
   maxAttempts: number | null;
   settings: AssignmentSettingsJson;
+  gameMode?: GameMode;
+  modeConfig?: Record<string, unknown>;
   quizTitle: string;
   subject: string;
   gradeLevel: string;
@@ -115,6 +118,7 @@ export interface SoloQuestionSnapshot {
   points: number;
   timeLimitSeconds: number;
   mediaUrl: string | null;
+  metadata?: Record<string, unknown>;
   startedAt: string | null;
   closesAt: string | null;
 }
@@ -152,6 +156,8 @@ export interface StartAssignmentAttemptActiveResult {
   resumed: boolean;
   phase: EnginePhase;
   roomStatus: RoomStatus;
+  gameMode?: GameMode;
+  modeConfig?: Record<string, unknown>;
   currentQuestionIndex: number;
   totalQuestions: number;
   configSnapshot: Record<string, unknown>;
@@ -227,6 +233,8 @@ export interface AdvanceSoloQuestionActiveResult {
   sessionId: string;
   phase: EnginePhase;
   roomStatus: RoomStatus;
+  gameMode?: GameMode;
+  modeConfig?: Record<string, unknown>;
   currentQuestionIndex: number;
   totalQuestions: number;
   alreadyAdvanced: boolean;
@@ -291,6 +299,8 @@ export interface GetSoloAttemptStateResult {
   status: SoloAttemptStatus;
   phase: EnginePhase;
   roomStatus: RoomStatus;
+  gameMode?: GameMode;
+  modeConfig?: Record<string, unknown>;
   currentQuestionIndex: number;
   totalQuestions: number;
   configSnapshot: Record<string, unknown>;
